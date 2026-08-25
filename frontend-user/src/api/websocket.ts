@@ -33,6 +33,31 @@ export interface Diagnostic {
   message: string
 }
 
+export interface DiagnosticComparison {
+  added: Diagnostic[]
+  removed: Diagnostic[]
+  persisting: Diagnostic[]
+}
+
+export interface DiagnosticHistoryEntry {
+  version: number
+  timestamp: string
+  contentHash: string
+  count: number
+}
+
+export interface DiagnosticsResult {
+  uri: string
+  diagnostics: Diagnostic[]
+  version: number
+  dialect: string
+  contentHash: string
+  timestamp: string
+  comparison: DiagnosticComparison
+  history: DiagnosticHistoryEntry[]
+  success?: boolean
+}
+
 export interface CompletionItem {
   label: string
   kind: number
@@ -50,6 +75,7 @@ export interface WebSocketClientOptions {
   onMessage?: (message: LSPMessage) => void
   onStatusChange?: (status: ConnectionStatus) => void
   onDiagnostics?: (uri: string, diagnostics: Diagnostic[]) => void
+  onDiagnosticsUpdate?: (uri: string, result: DiagnosticsResult) => void
   onCompletion?: (items: CompletionItem[]) => void
 }
 
@@ -70,6 +96,7 @@ export class WebSocketClient {
   private onMessage?: (message: LSPMessage) => void
   private onStatusChange?: (status: ConnectionStatus) => void
   private onDiagnostics?: (uri: string, diagnostics: Diagnostic[]) => void
+  private onDiagnosticsUpdate?: (uri: string, result: DiagnosticsResult) => void
   private onCompletion?: (items: CompletionItem[]) => void
 
   constructor(options: WebSocketClientOptions) {
@@ -79,6 +106,7 @@ export class WebSocketClient {
     this.onMessage = options.onMessage
     this.onStatusChange = options.onStatusChange
     this.onDiagnostics = options.onDiagnostics
+    this.onDiagnosticsUpdate = options.onDiagnosticsUpdate
     this.onCompletion = options.onCompletion
   }
 
@@ -161,8 +189,11 @@ export class WebSocketClient {
 
       // Handle diagnostics in result (before resolving pending request)
       if (message.result && typeof message.result === 'object' && 'diagnostics' in (message.result as object)) {
-        const result = message.result as { uri: string; diagnostics: Diagnostic[] }
+        const result = message.result as DiagnosticsResult
         this.onDiagnostics?.(result.uri, result.diagnostics)
+        if (result.comparison && Array.isArray(result.history)) {
+          this.onDiagnosticsUpdate?.(result.uri, result)
+        }
       }
 
       // Handle completion response in result

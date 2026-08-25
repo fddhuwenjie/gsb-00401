@@ -5,7 +5,35 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useEditorStore } from '@/stores/editor'
 import { useConnectionStore } from '@/stores/connection'
-import type { Diagnostic } from '@/api/websocket'
+import type { Diagnostic, DiagnosticsResult } from '@/api/websocket'
+
+function makeResult(overrides: Partial<DiagnosticsResult> = {}): DiagnosticsResult {
+  const diag = (message: string, line = 0): Diagnostic => ({
+    range: { start: { line, character: 0 }, end: { line, character: 1 } },
+    severity: 1,
+    code: 'PRS001',
+    message,
+    source: 'sqlfluff',
+  })
+  return {
+    uri: 'file:///test.sql',
+    diagnostics: [diag('persist'), diag('added', 1)],
+    version: 2,
+    dialect: 'ansi',
+    contentHash: 'hash-v2',
+    timestamp: '2026-08-25T12:00:00.000Z',
+    comparison: {
+      added: [diag('added', 1)],
+      removed: [diag('removed', 2)],
+      persisting: [diag('persist')],
+    },
+    history: [
+      { version: 2, timestamp: '2026-08-25T12:00:00.000Z', contentHash: 'hash-v2', count: 2 },
+      { version: 1, timestamp: '2026-08-25T11:59:00.000Z', contentHash: 'hash-v1', count: 2 },
+    ],
+    ...overrides,
+  }
+}
 
 describe('EditorStore', () => {
   beforeEach(() => {
@@ -186,6 +214,126 @@ describe('EditorStore', () => {
       expect(store.diagnostics).toEqual([])
       expect(store.cursorPosition).toEqual({ line: 1, column: 1 })
       expect(store.isLinting).toBe(false)
+    })
+  })
+
+  describe('setDiagnosticsResult', () => {
+    it('should populate version, timestamp, hash and comparison state', () => {
+      const store = useEditorStore()
+      store.setLinting(true)
+      store.setDiagnosticsResult(makeResult())
+
+      expect(store.diagnostics).toHaveLength(2)
+      expect(store.diagnosticVersion).toBe(2)
+      expect(store.diagnosticTimestamp).toBe('2026-08-25T12:00:00.000Z')
+      expect(store.diagnosticContentHash).toBe('hash-v2')
+      expect(store.addedDiagnostics.map(d => d.message)).toEqual(['added'])
+      expect(store.removedDiagnostics.map(d => d.message)).toEqual(['removed'])
+      expect(store.persistingDiagnostics.map(d => d.message)).toEqual(['persist'])
+      expect(store.diagnosticHistory).toHaveLength(2)
+      expect(store.isLinting).toBe(false)
+    })
+
+    it('should expose category counts', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsResult(makeResult())
+
+      expect(store.addedCount).toBe(1)
+      expect(store.removedCount).toBe(1)
+      expect(store.persistingCount).toBe(1)
+    })
+
+    it('should produce a non-empty formatted timestamp', () => {
+      const store = useEditorStore()
+      expect(store.formattedTimestamp).toBe('')
+      store.setDiagnosticsResult(makeResult())
+      expect(store.formattedTimestamp).not.toBe('')
+      expect(typeof store.formattedTimestamp).toBe('string')
+    })
+  })
+
+  describe('setFilter and visibleDiagnostics', () => {
+    it('should switch visible diagnostics by category', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsResult(makeResult())
+
+      expect(store.activeFilter).toBe('all')
+      expect(store.visibleDiagnostics).toHaveLength(2)
+
+      store.setFilter('added')
+      expect(store.visibleDiagnostics.map(d => d.message)).toEqual(['added'])
+
+      store.setFilter('removed')
+      expect(store.visibleDiagnostics.map(d => d.message)).toEqual(['removed'])
+
+      store.setFilter('persisting')
+      expect(store.visibleDiagnostics.map(d => d.message)).toEqual(['persist'])
+
+      store.setFilter('all')
+      expect(store.visibleDiagnostics).toHaveLength(2)
+    })
+  })
+
+  describe('getDiagnosticCategory', () => {
+    it('should classify a diagnostic into added/removed/persisting', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsResult(makeResult())
+
+      const added = store.addedDiagnostics[0]
+      const removed = store.removedDiagnostics[0]
+      const persisting = store.persistingDiagnostics[0]
+
+      expect(store.getDiagnosticCategory(added)).toBe('added')
+      expect(store.getDiagnosticCategory(removed)).toBe('removed')
+      expect(store.getDiagnosticCategory(persisting)).toBe('persisting')
+    })
+
+    it('should return all for an unknown diagnostic', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsResult(makeResult())
+      const unknown: Diagnostic = {
+        range: { start: { line: 9, character: 0 }, end: { line: 9, character: 1 } },
+        severity: 1,
+        message: 'unknown',
+        source: 'test',
+      }
+      expect(store.getDiagnosticCategory(unknown)).toBe('all')
+    })
+  })
+
+  describe('clearDiagnostics', () => {
+    it('should clear comparison and history state', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsResult(makeResult())
+
+      store.clearDiagnostics()
+
+      expect(store.diagnostics).toEqual([])
+      expect(store.addedDiagnostics).toEqual([])
+      expect(store.removedDiagnostics).toEqual([])
+      expect(store.persistingDiagnostics).toEqual([])
+      expect(store.diagnosticHistory).toEqual([])
+      expect(store.diagnosticVersion).toBe(0)
+      expect(store.diagnosticTimestamp).toBe('')
+      expect(store.diagnosticContentHash).toBe('')
+    })
+  })
+
+  describe('reset with cache state', () => {
+    it('should reset comparison state and filter to defaults', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsResult(makeResult())
+      store.setFilter('added')
+
+      store.reset()
+
+      expect(store.diagnosticVersion).toBe(0)
+      expect(store.diagnosticTimestamp).toBe('')
+      expect(store.addedDiagnostics).toEqual([])
+      expect(store.removedDiagnostics).toEqual([])
+      expect(store.persistingDiagnostics).toEqual([])
+      expect(store.diagnosticHistory).toEqual([])
+      expect(store.activeFilter).toBe('all')
     })
   })
 })

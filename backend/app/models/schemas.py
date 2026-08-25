@@ -113,6 +113,34 @@ class DiagnosticsParams(BaseModel):
     diagnostics: List[Diagnostic]
 
 
+class DiagnosticComparison(BaseModel):
+    """Diff of diagnostics between two consecutive versions."""
+    added: List[Diagnostic] = Field(default_factory=list)
+    removed: List[Diagnostic] = Field(default_factory=list)
+    persisting: List[Diagnostic] = Field(default_factory=list)
+
+
+class DiagnosticHistoryEntry(BaseModel):
+    """Lightweight metadata for a cached diagnostics version."""
+    version: int = Field(..., ge=1)
+    timestamp: str
+    contentHash: str
+    count: int = Field(..., ge=0)
+
+
+class DiagnosticsResult(BaseModel):
+    """Result returned for lint-triggering requests (didOpen/didChange/setDialect)."""
+    uri: str
+    diagnostics: List[Diagnostic]
+    version: int = Field(..., ge=1)
+    dialect: str
+    contentHash: str
+    timestamp: str
+    comparison: DiagnosticComparison
+    history: List[DiagnosticHistoryEntry] = Field(default_factory=list)
+    success: Optional[bool] = None
+
+
 class CompletionParams(BaseModel):
     """Parameters for completion request."""
     uri: str
@@ -137,6 +165,9 @@ __all__ = [
     "LSPRequest",
     "LSPResponse",
     "DiagnosticsParams",
+    "DiagnosticComparison",
+    "DiagnosticHistoryEntry",
+    "DiagnosticsResult",
     "CompletionParams",
     "SetDialectParams",
 ]
