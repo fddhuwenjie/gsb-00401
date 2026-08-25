@@ -188,6 +188,178 @@ describe('EditorStore', () => {
       expect(store.isLinting).toBe(false)
     })
   })
+
+  describe('diagnostics cache state', () => {
+    const sampleDiagnostics: Diagnostic[] = [
+      {
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+        severity: 1,
+        code: 'PRS',
+        message: 'Parse error',
+        source: 'sqlfluff'
+      }
+    ]
+
+    it('should store meta and comparison via setDiagnosticsWithMeta', () => {
+      const store = useEditorStore()
+      const comparison = { added: sampleDiagnostics, resolved: [], unchanged: [] }
+
+      store.setDiagnosticsWithMeta(sampleDiagnostics, {
+        dialect: 'ansi',
+        digest: 'abc123',
+        timestamp: 1724567890,
+        sequence: 3,
+        comparison,
+      })
+
+      expect(store.diagnostics).toEqual(sampleDiagnostics)
+      expect(store.isLinting).toBe(false)
+      expect(store.diagnosticsMeta).toEqual({
+        dialect: 'ansi',
+        digest: 'abc123',
+        timestamp: 1724567890,
+        sequence: 3,
+      })
+      expect(store.comparison).toEqual(comparison)
+    })
+
+    it('should keep previous meta when setDiagnosticsWithMeta called without meta', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsWithMeta(sampleDiagnostics, { timestamp: 1724567890, sequence: 1 })
+      store.setDiagnosticsWithMeta([])
+
+      expect(store.diagnostics).toEqual([])
+      expect(store.diagnosticsMeta?.timestamp).toBe(1724567890)
+    })
+
+    it('should clear meta and comparison on clearDiagnostics', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsWithMeta(sampleDiagnostics, {
+        timestamp: 1724567890,
+        comparison: { added: [], resolved: sampleDiagnostics, unchanged: [] },
+      })
+
+      store.clearDiagnostics()
+
+      expect(store.diagnostics).toEqual([])
+      expect(store.diagnosticsMeta).toBeNull()
+      expect(store.comparison).toBeNull()
+    })
+
+    it('should store diagnostics history', () => {
+      const store = useEditorStore()
+      const history = [
+        {
+          uri: 'file:///editor.sql',
+          dialect: 'ansi',
+          digest: 'abc123',
+          diagnostics: sampleDiagnostics,
+          timestamp: 1724567890,
+          sequence: 1,
+        }
+      ]
+
+      store.setDiagnosticsHistory(history)
+      expect(store.diagnosticsHistory).toEqual(history)
+    })
+
+    it('should reset cache state on reset', () => {
+      const store = useEditorStore()
+      store.setDiagnosticsWithMeta(sampleDiagnostics, { timestamp: 1724567890 })
+      store.setDiagnosticsHistory([
+        {
+          uri: 'file:///editor.sql',
+          dialect: 'ansi',
+          digest: 'abc123',
+          diagnostics: [],
+          timestamp: 1724567890,
+          sequence: 1,
+        }
+      ])
+
+      store.reset()
+
+      expect(store.diagnosticsMeta).toBeNull()
+      expect(store.comparison).toBeNull()
+      expect(store.diagnosticsHistory).toEqual([])
+    })
+
+    it('should apply result for the current document', () => {
+      const store = useEditorStore()
+      const applied = store.applyDiagnosticsResult(
+        'file:///editor.sql',
+        sampleDiagnostics,
+        { digest: 'abc123', timestamp: 1724567890, sequence: 1 }
+      )
+
+      expect(applied).toBe(true)
+      expect(store.diagnostics).toEqual(sampleDiagnostics)
+      expect(store.diagnosticsMeta?.sequence).toBe(1)
+    })
+
+    it('should ignore results for other documents', () => {
+      const store = useEditorStore()
+      const applied = store.applyDiagnosticsResult(
+        'file:///other.sql',
+        sampleDiagnostics,
+        { sequence: 5 }
+      )
+
+      expect(applied).toBe(false)
+      expect(store.diagnostics).toEqual([])
+      expect(store.diagnosticsMeta).toBeNull()
+    })
+
+    it('should ignore results older than the current version', () => {
+      const store = useEditorStore()
+      store.applyDiagnosticsResult('file:///editor.sql', sampleDiagnostics, { sequence: 3 })
+
+      const applied = store.applyDiagnosticsResult('file:///editor.sql', [], { sequence: 2 })
+
+      expect(applied).toBe(false)
+      expect(store.diagnostics).toEqual(sampleDiagnostics)
+      expect(store.diagnosticsMeta?.sequence).toBe(3)
+    })
+
+    it('should accept results with equal or newer version', () => {
+      const store = useEditorStore()
+      store.applyDiagnosticsResult('file:///editor.sql', sampleDiagnostics, { sequence: 3 })
+
+      expect(store.applyDiagnosticsResult('file:///editor.sql', [], { sequence: 4 })).toBe(true)
+      expect(store.diagnostics).toEqual([])
+      expect(store.diagnosticsMeta?.sequence).toBe(4)
+    })
+
+    it('should accept results without sequence information', () => {
+      const store = useEditorStore()
+      store.applyDiagnosticsResult('file:///editor.sql', sampleDiagnostics, { sequence: 3 })
+
+      const applied = store.applyDiagnosticsResult('file:///editor.sql', [])
+
+      expect(applied).toBe(true)
+      expect(store.diagnostics).toEqual([])
+    })
+
+    it('should apply history only for the current document', () => {
+      const store = useEditorStore()
+      const history = [
+        {
+          uri: 'file:///editor.sql',
+          dialect: 'ansi',
+          digest: 'abc123',
+          diagnostics: [],
+          timestamp: 1724567890,
+          sequence: 1,
+        }
+      ]
+
+      expect(store.applyDiagnosticsHistory('file:///other.sql', history)).toBe(false)
+      expect(store.diagnosticsHistory).toEqual([])
+
+      expect(store.applyDiagnosticsHistory('file:///editor.sql', history)).toBe(true)
+      expect(store.diagnosticsHistory).toEqual(history)
+    })
+  })
 })
 
 describe('ConnectionStore', () => {
@@ -269,14 +441,14 @@ describe('ConnectionStore', () => {
       const store = useConnectionStore()
       
       store.setStatus('connected')
-      expect(store.statusText).toBe('Connected')
+      expect(store.statusText).toBe('已连接')
       
       store.setStatus('disconnected')
-      expect(store.statusText).toBe('Disconnected')
+      expect(store.statusText).toBe('未连接')
       
       store.setReconnectAttempt(3)
       store.setStatus('connecting')
-      expect(store.statusText).toContain('Connecting')
+      expect(store.statusText).toContain('连接中')
       expect(store.statusText).toContain('3')
     })
 

@@ -151,6 +151,91 @@ describe('WebSocketClient', () => {
 
     expect(onDiagnostics).toHaveBeenCalled()
   })
+
+  it('should pass cache metadata to diagnostics callback', async () => {
+    const onDiagnostics = vi.fn()
+    const options: WebSocketClientOptions = {
+      url: 'ws://localhost:8000/ws',
+      onDiagnostics,
+    }
+
+    client = new WebSocketClient(options)
+    client.connect()
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const comparison = { added: [], resolved: [], unchanged: [] }
+    const mockWs = (client as unknown as { ws: MockWebSocket }).ws
+    mockWs.onmessage?.({
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          uri: 'file:///test.sql',
+          diagnostics: [],
+          dialect: 'ansi',
+          digest: 'abc123',
+          timestamp: 1724567890.5,
+          sequence: 2,
+          comparison,
+        },
+      }),
+    })
+
+    expect(onDiagnostics).toHaveBeenCalledWith(
+      'file:///test.sql',
+      [],
+      {
+        dialect: 'ansi',
+        digest: 'abc123',
+        timestamp: 1724567890.5,
+        sequence: 2,
+        comparison,
+      }
+    )
+  })
+
+  it('should request diagnostics history', async () => {
+    const options: WebSocketClientOptions = {
+      url: 'ws://localhost:8000/ws',
+    }
+
+    client = new WebSocketClient(options)
+    client.connect()
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const historyPromise = client.requestDiagnosticsHistory('file:///test.sql')
+
+    // The first request of a fresh client uses id 1
+    const mockWs = (client as unknown as { ws: MockWebSocket }).ws
+    mockWs.onmessage?.({
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          uri: 'file:///test.sql',
+          maxEntries: 10,
+          entries: [
+            {
+              uri: 'file:///test.sql',
+              dialect: 'ansi',
+              digest: 'abc123',
+              diagnostics: [],
+              timestamp: 1724567890,
+              sequence: 1,
+            },
+          ],
+        },
+      }),
+    })
+
+    const history = await historyPromise
+    expect(history.maxEntries).toBe(10)
+    expect(history.entries).toHaveLength(1)
+    expect(history.entries[0].digest).toBe('abc123')
+    expect(history.entries[0].sequence).toBe(1)
+  })
 })
 
 describe('WebSocketClient reconnection', () => {

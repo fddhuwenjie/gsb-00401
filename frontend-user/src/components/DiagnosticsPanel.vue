@@ -3,9 +3,25 @@
     <div class="panel-header">
       <span class="panel-title">问题</span>
       <span class="panel-count">{{ editorStore.diagnostics.length }}</span>
+      <span v-if="producedAtText" class="panel-meta" :title="digestTitle">
+        {{ producedAtText }}{{ versionText }}
+      </span>
       <a-button type="text" size="small" @click="$emit('close')">
         <CloseOutlined />
       </a-button>
+    </div>
+
+    <!-- Comparison with previous version -->
+    <div v-if="editorStore.comparison" class="comparison-bar">
+      <span class="comparison-item comparison-added">
+        <PlusCircleOutlined /> 新增 {{ editorStore.comparison.added.length }}
+      </span>
+      <span class="comparison-item comparison-resolved">
+        <CheckCircleOutlined /> 已消失 {{ editorStore.comparison.resolved.length }}
+      </span>
+      <span class="comparison-item comparison-unchanged">
+        <MinusCircleOutlined /> 仍存在 {{ editorStore.comparison.unchanged.length }}
+      </span>
     </div>
 
     <div class="panel-content">
@@ -24,24 +40,77 @@
             <InfoCircleOutlined v-else />
           </span>
           <span class="diagnostic-message">{{ diagnostic.message }}</span>
+          <span v-if="statusOf(diagnostic)" :class="['diagnostic-status', `status-${statusOf(diagnostic)}`]">
+            {{ statusOf(diagnostic) === 'added' ? '新增' : '仍存在' }}
+          </span>
           <span class="diagnostic-location">
             [Ln {{ diagnostic.range.start.line + 1 }}, Col {{ diagnostic.range.start.character + 1 }}]
           </span>
           <span v-if="diagnostic.code" class="diagnostic-code">{{ diagnostic.code }}</span>
         </div>
       </div>
+
+      <!-- Resolved problems (disappeared since previous version) -->
+      <template v-if="editorStore.comparison && editorStore.comparison.resolved.length > 0">
+        <div class="section-divider">已消失的问题</div>
+        <div class="diagnostics-list">
+          <div
+            v-for="(diagnostic, index) in editorStore.comparison.resolved"
+            :key="`resolved-${index}`"
+            class="diagnostic-item diagnostic-resolved"
+          >
+            <span class="severity-icon status-resolved">
+              <CheckCircleOutlined />
+            </span>
+            <span class="diagnostic-message">{{ diagnostic.message }}</span>
+            <span class="diagnostic-location">
+              [Ln {{ diagnostic.range.start.line + 1 }}, Col {{ diagnostic.range.start.character + 1 }}]
+            </span>
+            <span v-if="diagnostic.code" class="diagnostic-code">{{ diagnostic.code }}</span>
+          </div>
+        </div>
+      </template>
+
+      <!-- Cached version history (in-process, last 10) -->
+      <template v-if="editorStore.diagnosticsHistory.length > 0">
+        <div class="section-divider" @click="showHistory = !showHistory">
+          历史版本（{{ editorStore.diagnosticsHistory.length }}/10）
+          <DownOutlined v-if="showHistory" />
+          <RightOutlined v-else />
+        </div>
+        <div v-if="showHistory" class="history-list">
+          <div
+            v-for="entry in reversedHistory"
+            :key="entry.sequence"
+            class="history-item"
+          >
+            <span class="history-seq">#{{ entry.sequence }}</span>
+            <span class="history-time">{{ formatTimestamp(entry.timestamp) }}</span>
+            <span class="history-digest">{{ entry.digest.slice(0, 8) }}</span>
+            <span class="history-dialect">{{ entry.dialect }}</span>
+            <span class="history-count">{{ entry.diagnostics.length }} 个问题</span>
+          </div>
+        </div>
+      </template>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import {
   CloseOutlined,
   ExclamationCircleOutlined,
   WarningOutlined,
   InfoCircleOutlined,
+  PlusCircleOutlined,
+  CheckCircleOutlined,
+  MinusCircleOutlined,
+  DownOutlined,
+  RightOutlined,
 } from '@ant-design/icons-vue'
 import { useEditorStore } from '@/stores/editor'
+import type { Diagnostic } from '@/api/websocket'
 
 defineEmits<{
   (e: 'close'): void
@@ -49,6 +118,41 @@ defineEmits<{
 }>()
 
 const editorStore = useEditorStore()
+const showHistory = ref(false)
+
+const producedAtText = computed(() => {
+  const ts = editorStore.diagnosticsMeta?.timestamp
+  return ts ? formatTimestamp(ts) : ''
+})
+
+const versionText = computed(() => {
+  const seq = editorStore.diagnosticsMeta?.sequence
+  return seq ? ` · 版本 #${seq}` : ''
+})
+
+const digestTitle = computed(() => {
+  const digest = editorStore.diagnosticsMeta?.digest
+  return digest ? `内容摘要: ${digest}` : ''
+})
+
+const reversedHistory = computed(() => [...editorStore.diagnosticsHistory].reverse())
+
+function formatTimestamp(ts: number): string {
+  return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+function diagnosticKey(d: Diagnostic): string {
+  return `${d.code}|${d.message}|${d.range.start.line}:${d.range.start.character}`
+}
+
+function statusOf(diagnostic: Diagnostic): 'added' | 'unchanged' | '' {
+  const comparison = editorStore.comparison
+  if (!comparison) return ''
+  const key = diagnosticKey(diagnostic)
+  if (comparison.added.some((d) => diagnosticKey(d) === key)) return 'added'
+  if (comparison.unchanged.some((d) => diagnosticKey(d) === key)) return 'unchanged'
+  return ''
+}
 
 function getSeverityClass(severity: number): string {
   switch (severity) {
@@ -97,6 +201,112 @@ function getSeverityClass(severity: number): string {
   background-color: $primary-color;
   color: $text-inverse;
   border-radius: 10px;
+}
+
+.panel-meta {
+  flex: 1;
+  color: $text-secondary;
+  font-size: $font-size-sm;
+}
+
+.comparison-bar {
+  display: flex;
+  align-items: center;
+  gap: $spacing-md;
+  padding: $spacing-xs $spacing-md;
+  background-color: $bg-base;
+  border-bottom: 1px solid $border-color;
+}
+
+.comparison-item {
+  display: flex;
+  align-items: center;
+  gap: $spacing-xs;
+  font-size: $font-size-sm;
+}
+
+.comparison-added {
+  color: $error-color;
+}
+
+.comparison-resolved {
+  color: $success-color;
+}
+
+.comparison-unchanged {
+  color: $text-secondary;
+}
+
+.section-divider {
+  display: flex;
+  align-items: center;
+  gap: $spacing-xs;
+  margin-top: $spacing-sm;
+  padding: $spacing-xs $spacing-md;
+  color: $text-secondary;
+  font-size: $font-size-sm;
+  cursor: pointer;
+  user-select: none;
+}
+
+.diagnostic-status {
+  flex-shrink: 0;
+  padding: 0 $spacing-xs;
+  font-size: 11px;
+  border-radius: $border-radius-sm;
+}
+
+.status-added {
+  color: $error-color;
+  background-color: rgba($error-color, 0.12);
+}
+
+.status-unchanged {
+  color: $text-secondary;
+  background-color: $bg-base;
+}
+
+.status-resolved {
+  color: $success-color;
+}
+
+.diagnostic-resolved {
+  opacity: 0.7;
+
+  .diagnostic-message {
+    text-decoration: line-through;
+  }
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 $spacing-sm;
+}
+
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: $spacing-md;
+  padding: $spacing-xs $spacing-md;
+  border-radius: $border-radius-sm;
+  color: $text-secondary;
+  font-size: $font-size-sm;
+  font-family: $font-family-code;
+
+  &:hover {
+    background-color: $bg-base;
+  }
+}
+
+.history-seq {
+  flex-shrink: 0;
+  color: $primary-color;
+}
+
+.history-count {
+  margin-left: auto;
 }
 
 .panel-content {
