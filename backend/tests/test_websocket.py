@@ -388,6 +388,102 @@ class TestWebSocketIntegration:
             assert "result" in response
 
 
+class TestDiagnosticsHistoryWebSocket:
+    """WebSocket tests for diagnostics cache, comparison and timestamps."""
+
+    def _send(self, websocket, msg_id: int, method: str, params: dict) -> dict:
+        websocket.send_json({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "method": method,
+            "params": params,
+        })
+        return websocket.receive_json()
+
+    def test_did_open_returns_history_metadata(self):
+        """didOpen result includes version, timestamp, hash, comparison and history."""
+        client = TestClient(app)
+
+        with client.websocket_connect("/ws?client_id=hist-1") as websocket:
+            websocket.receive_json()  # welcome
+
+            response = self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {
+                    "uri": "file:///history.sql",
+                    "languageId": "sql",
+                    "text": "SELECT id FROM users",
+                }
+            })
+
+            result = response["result"]
+            assert result["uri"] == "file:///history.sql"
+            assert result["version"] == 1
+            assert isinstance(result["timestamp"], str) and result["timestamp"]
+            assert isinstance(result["contentHash"], str) and len(result["contentHash"]) == 64
+            assert set(result["comparison"].keys()) == {"added", "removed", "persisting"}
+            assert isinstance(result["history"], list)
+            assert len(result["history"]) == 1
+            entry = result["history"][0]
+            assert entry["version"] == 1
+            assert "timestamp" in entry
+            assert "count" in entry
+            assert "contentHash" in entry
+
+    def test_did_change_grows_history_and_increments_version(self):
+        """Subsequent didChange responses carry incrementing versions and history."""
+        client = TestClient(app)
+
+        with client.websocket_connect("/ws?client_id=hist-2") as websocket:
+            websocket.receive_json()
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {
+                    "uri": "file:///history2.sql",
+                    "languageId": "sql",
+                    "text": "SELECT 1",
+                }
+            })
+
+            response = self._send(websocket, 2, "textDocument/didChange", {
+                "textDocument": {"uri": "file:///history2.sql"},
+                "contentChanges": [{"text": "SELECT 2"}],
+            })
+
+            result = response["result"]
+            assert result["version"] == 2
+            assert len(result["history"]) == 2
+            assert [h["version"] for h in result["history"]] == [2, 1]
+            assert result["contentHash"] != result["history"][1]["contentHash"]
+
+    def test_set_dialect_result_includes_cache_fields(self):
+        """setDialect result exposes success together with cache metadata."""
+        client = TestClient(app)
+
+        with client.websocket_connect("/ws?client_id=hist-3") as websocket:
+            websocket.receive_json()
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {
+                    "uri": "file:///dialect.sql",
+                    "languageId": "sql",
+                    "text": "SELECT 1",
+                }
+            })
+
+            response = self._send(websocket, 2, "setDialect", {
+                "uri": "file:///dialect.sql",
+                "dialect": "hive",
+            })
+
+            result = response["result"]
+            assert result["success"] is True
+            assert result["dialect"] == "hive"
+            assert "version" in result
+            assert "timestamp" in result
+            assert "comparison" in result
+            assert "history" in result
+
+
 class TestHTTPEndpoints:
     """Tests for HTTP endpoints."""
     

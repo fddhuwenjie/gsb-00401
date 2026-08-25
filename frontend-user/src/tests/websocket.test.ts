@@ -151,6 +151,79 @@ describe('WebSocketClient', () => {
 
     expect(onDiagnostics).toHaveBeenCalled()
   })
+
+  it('should fire onDiagnosticsUpdate with comparison and history', async () => {
+    const onDiagnostics = vi.fn()
+    const onDiagnosticsUpdate = vi.fn()
+    const options: WebSocketClientOptions = {
+      url: 'ws://localhost:8000/ws',
+      onDiagnostics,
+      onDiagnosticsUpdate,
+    }
+
+    client = new WebSocketClient(options)
+    client.connect()
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const result = {
+      uri: 'file:///test.sql',
+      diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, severity: 1, message: 'err' }],
+      version: 2,
+      dialect: 'ansi',
+      contentHash: 'abc123',
+      timestamp: '2026-08-25T12:00:00.000Z',
+      comparison: {
+        added: [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 3 } }, severity: 1, message: 'new' }],
+        removed: [],
+        persisting: [],
+      },
+      history: [{ version: 2, timestamp: '2026-08-25T12:00:00.000Z', contentHash: 'abc123', count: 1 }],
+    }
+
+    const mockWs = (client as unknown as { ws: MockWebSocket }).ws
+    mockWs.onmessage?.({
+      data: JSON.stringify({ jsonrpc: '2.0', id: 1, result }),
+    })
+
+    expect(onDiagnostics).toHaveBeenCalledWith('file:///test.sql', result.diagnostics)
+    expect(onDiagnosticsUpdate).toHaveBeenCalledTimes(1)
+    const [uri, payload] = onDiagnosticsUpdate.mock.calls[0]
+    expect(uri).toBe('file:///test.sql')
+    expect(payload.version).toBe(2)
+    expect(payload.dialect).toBe('ansi')
+    expect(payload.contentHash).toBe('abc123')
+    expect(payload.timestamp).toBe('2026-08-25T12:00:00.000Z')
+    expect(payload.comparison.added).toHaveLength(1)
+    expect(payload.history).toHaveLength(1)
+  })
+
+  it('should not fire onDiagnosticsUpdate for legacy results without comparison', async () => {
+    const onDiagnosticsUpdate = vi.fn()
+    const options: WebSocketClientOptions = {
+      url: 'ws://localhost:8000/ws',
+      onDiagnosticsUpdate,
+    }
+
+    client = new WebSocketClient(options)
+    client.connect()
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const mockWs = (client as unknown as { ws: MockWebSocket }).ws
+    mockWs.onmessage?.({
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          uri: 'file:///legacy.sql',
+          diagnostics: [],
+        },
+      }),
+    })
+
+    expect(onDiagnosticsUpdate).not.toHaveBeenCalled()
+  })
 })
 
 describe('WebSocketClient reconnection', () => {
