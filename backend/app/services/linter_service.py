@@ -17,9 +17,23 @@ class LinterService:
     """Service for SQL linting using SQLFluff."""
     
     def __init__(self):
-        self._executor = ThreadPoolExecutor(max_workers=4)
+        self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=4)
         self._linters: dict = {}
         logger.info("LinterService initialized")
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        """
+        Return a live executor, recreating it after a shutdown.
+
+        The singleton service can outlive an application lifespan shutdown
+        (e.g. when tests tear down the FastAPI app and a new client connects
+        afterwards); a shut-down executor rejects new submissions, so we
+        lazily create a fresh one.
+        """
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=4)
+            logger.debug("Recreated linter thread pool executor after shutdown")
+        return self._executor
     
     def _get_linter(self, dialect: str) -> Linter:
         """
@@ -142,7 +156,7 @@ class LinterService:
         try:
             diagnostics = await asyncio.wait_for(
                 loop.run_in_executor(
-                    self._executor,
+                    self._get_executor(),
                     self._lint_sync,
                     sql,
                     dialect
@@ -159,7 +173,9 @@ class LinterService:
     
     def shutdown(self):
         """Shutdown the executor."""
-        self._executor.shutdown(wait=False)
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
         logger.info("LinterService shutdown")
 
 

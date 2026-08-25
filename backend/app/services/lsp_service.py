@@ -1,20 +1,21 @@
 """
 LSP Service orchestrating linting and completion.
 """
-import asyncio
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ..config import settings
 from ..core import logger, InvalidDialectException
 from ..models import (
     Diagnostic,
+    DiagnosticEntry,
     CompletionItem,
     LSPRequest,
     LSPResponse,
-    DiagnosticsParams,
 )
 from .linter_service import linter_service
 from .completion_service import completion_service
+from .diagnostics_cache import diagnostics_cache, content_digest
 
 
 class LSPService:
@@ -25,7 +26,8 @@ class LSPService:
     def __init__(self):
         self._documents: Dict[str, str] = {}
         self._dialects: Dict[str, str] = {}
-        self._pending_lint: Dict[str, asyncio.Task] = {}
+        # Monotonic lint version per URI; used to reject stale async lint results
+        self._doc_versions: Dict[str, int] = {}
         logger.info("LSPService initialized")
     
     def get_dialect(self, uri: str) -> str:
@@ -54,7 +56,7 @@ class LSPService:
         uri: str,
         text: str,
         language_id: str = "sql"
-    ) -> List[Diagnostic]:
+    ) -> DiagnosticEntry:
         """
         Handle textDocument/didOpen notification.
         
@@ -64,18 +66,21 @@ class LSPService:
             language_id: Language identifier.
             
         Returns:
-            List of diagnostics.
+            The committed diagnostics entry.
         """
         self._documents[uri] = text
+        # Opening starts a new document session: invalidate any lint run that
+        # was still in flight from a previous (already closed) session.
+        diagnostics_cache.bump_generation(uri)
         logger.info(f"Document opened: {uri}")
-        
-        return await self._lint_document(uri)
+
+        return await self._lint_and_record(uri, trigger="didOpen")
     
     async def handle_did_change(
         self,
         uri: str,
         text: str
-    ) -> List[Diagnostic]:
+    ) -> DiagnosticEntry:
         """
         Handle textDocument/didChange notification.
         
@@ -84,15 +89,12 @@ class LSPService:
             text: New document content.
             
         Returns:
-            List of diagnostics.
+            The committed diagnostics entry (or the latest entry if this run was
+            superseded by a newer concurrent change).
         """
         self._documents[uri] = text
         
-        # Cancel pending lint task for this document
-        if uri in self._pending_lint:
-            self._pending_lint[uri].cancel()
-        
-        return await self._lint_document(uri)
+        return await self._lint_and_record(uri, trigger="didChange")
     
     async def handle_did_close(self, uri: str) -> None:
         """
@@ -103,11 +105,11 @@ class LSPService:
         """
         self._documents.pop(uri, None)
         self._dialects.pop(uri, None)
-        
-        if uri in self._pending_lint:
-            self._pending_lint[uri].cancel()
-            del self._pending_lint[uri]
-        
+        self._doc_versions.pop(uri, None)
+        # clear() also bumps the session generation, so any lint that started
+        # before the close can never commit once it finishes.
+        diagnostics_cache.clear(uri)
+
         logger.info(f"Document closed: {uri}")
     
     async def handle_completion(
@@ -132,29 +134,126 @@ class LSPService:
         
         return completion_service.get_completions(text, line, character, dialect)
     
-    async def _lint_document(self, uri: str) -> List[Diagnostic]:
+    async def get_diagnostics_history(self, uri: str) -> List[Dict[str, Any]]:
         """
-        Lint a document and return diagnostics.
+        Get cached diagnostics history for a URI (newest first).
         
         Args:
             uri: Document URI.
             
         Returns:
-            List of diagnostics.
+            List of serialized diagnostics entries.
         """
+        entries = diagnostics_cache.get_history(uri)
+        return [self._serialize_entry(entry) for entry in entries]
+    
+    async def _lint_and_record(
+        self,
+        uri: str,
+        trigger: str
+    ) -> DiagnosticEntry:
+        """
+        Lint the current document state and commit the result to the cache.
+
+        The run captures two pieces of identity at start:
+
+        * a monotonic per-URI ``version`` — a newer change supersedes this run;
+        * the cache session ``generation`` — didClose/didOpen end the session.
+
+        When the asynchronous lint finishes, a result is permanently discarded
+        (never committed to history, never returned as latest) when either the
+        session generation changed (document closed/reopened while the check was
+        running) or a newer version was committed meanwhile. This also covers the
+        reopen case where version counters reset: an old-session result can no
+        longer appear "newer" than the reopened document's results.
+
+        Args:
+            uri: Document URI.
+            trigger: What triggered the lint (didOpen | didChange | setDialect).
+
+        Returns:
+            The diagnostics entry representing the latest known state.
+        """
+        version = self._next_version(uri)
+        session_generation = diagnostics_cache.current_generation(uri)
         text = self._documents.get(uri, "")
-        if not text.strip():
-            return []
-        
         dialect = self.get_dialect(uri)
-        
-        try:
-            diagnostics = await linter_service.lint(text, dialect)
-            logger.debug(f"Lint completed for {uri}: {len(diagnostics)} issues")
-            return diagnostics
-        except Exception as e:
-            logger.error(f"Lint failed for {uri}: {e}")
-            return []
+        digest = content_digest(text)
+
+        diagnostics: List[Diagnostic] = []
+        lint_failed = False
+        if text.strip():
+            try:
+                diagnostics = await linter_service.lint(text, dialect)
+                logger.debug(
+                    f"Lint completed for {uri} v{version}: {len(diagnostics)} issues"
+                )
+            except Exception as e:
+                # A failed lint must not poison the cache: an empty fallback
+                # result would be recorded as a "clean" version and make every
+                # real issue look removed on the next comparison.
+                logger.error(f"Lint failed for {uri} v{version}: {e}")
+                lint_failed = True
+
+        # The document may have been closed and/or reopened while the lint was
+        # running. Such results belong to a dead session and must be dropped
+        # permanently — they must neither overwrite the new session's results
+        # nor enter the history.
+        if diagnostics_cache.current_generation(uri) != session_generation:
+            logger.info(
+                f"Discarding lint result for {uri} v{version} from a closed "
+                f"session (generation {session_generation}); "
+                f"current generation is {diagnostics_cache.current_generation(uri)}"
+            )
+            latest = diagnostics_cache.get_latest(uri)
+            return latest if latest is not None else DiagnosticEntry(
+                uri=uri,
+                version=version,
+                dialect=dialect,
+                contentDigest=digest,
+                timestamp=datetime.now(timezone.utc),
+                diagnostics=diagnostics,
+                trigger=trigger,
+            )
+
+        entry = DiagnosticEntry(
+            uri=uri,
+            version=version,
+            dialect=dialect,
+            contentDigest=digest,
+            timestamp=datetime.now(timezone.utc),
+            diagnostics=diagnostics,
+            trigger=trigger,
+        )
+
+        if lint_failed:
+            # Return the transient result without committing it to history.
+            latest = diagnostics_cache.get_latest(uri)
+            return latest if latest is not None else entry
+
+        committed = diagnostics_cache.add(entry, generation=session_generation)
+        if committed is None:
+            latest = diagnostics_cache.get_latest(uri)
+            logger.info(
+                f"Stale lint result for {uri} v{version} discarded; "
+                f"returning latest v{latest.version if latest else 'unknown'}"
+            )
+            return latest if latest is not None else entry
+
+        return committed
+    
+    def _next_version(self, uri: str) -> int:
+        """Bump and return the monotonic lint version for a URI."""
+        version = self._doc_versions.get(uri, 0) + 1
+        self._doc_versions[uri] = version
+        return version
+    
+    @staticmethod
+    def _serialize_entry(entry: DiagnosticEntry) -> Dict[str, Any]:
+        """Serialize a diagnostics entry to a JSON-RPC friendly dict."""
+        data = entry.model_dump(mode="json", exclude_none=True)
+        data["diagnosticCount"] = len(entry.diagnostics)
+        return data
     
     async def process_request(self, request: LSPRequest) -> Optional[LSPResponse]:
         """
@@ -177,11 +276,11 @@ class LSPService:
                 text = params.get("textDocument", {}).get("text", "")
                 language_id = params.get("textDocument", {}).get("languageId", "sql")
                 
-                diagnostics = await self.handle_did_open(uri, text, language_id)
+                entry = await self.handle_did_open(uri, text, language_id)
                 
                 return LSPResponse(
                     id=request.id,
-                    result=DiagnosticsParams(uri=uri, diagnostics=diagnostics).model_dump()
+                    result=self._serialize_entry(entry)
                 )
             
             elif method == "textDocument/didChange":
@@ -189,11 +288,11 @@ class LSPService:
                 changes = params.get("contentChanges", [])
                 text = changes[0].get("text", "") if changes else ""
                 
-                diagnostics = await self.handle_did_change(uri, text)
+                entry = await self.handle_did_change(uri, text)
                 
                 return LSPResponse(
                     id=request.id,
-                    result=DiagnosticsParams(uri=uri, diagnostics=diagnostics).model_dump()
+                    result=self._serialize_entry(entry)
                 )
             
             elif method == "textDocument/didClose":
@@ -220,16 +319,25 @@ class LSPService:
                 
                 self.set_dialect(uri, dialect)
                 
-                # Re-lint with new dialect
-                diagnostics = await self._lint_document(uri)
+                # Re-lint with new dialect and record the result
+                entry = await self._lint_and_record(uri, trigger="setDialect")
+                result = self._serialize_entry(entry)
+                result["success"] = True
+                
+                return LSPResponse(
+                    id=request.id,
+                    result=result
+                )
+            
+            elif method == "diagnostics/history":
+                uri = params.get("uri") or params.get("textDocument", {}).get("uri", "")
+                entries = await self.get_diagnostics_history(uri)
                 
                 return LSPResponse(
                     id=request.id,
                     result={
-                        "success": True,
-                        "dialect": dialect,
                         "uri": uri,
-                        "diagnostics": [d.model_dump() for d in diagnostics]
+                        "entries": entries,
                     }
                 )
             
