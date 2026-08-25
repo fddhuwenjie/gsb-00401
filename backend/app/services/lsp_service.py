@@ -12,9 +12,11 @@ from ..models import (
     LSPRequest,
     LSPResponse,
     DiagnosticsParams,
+    DiagnosticsHistoryEntry,
 )
 from .linter_service import linter_service
 from .completion_service import completion_service
+from .diagnostics_cache import DiagnosticsCache, diagnostics_cache
 
 
 class LSPService:
@@ -26,6 +28,8 @@ class LSPService:
         self._documents: Dict[str, str] = {}
         self._dialects: Dict[str, str] = {}
         self._pending_lint: Dict[str, asyncio.Task] = {}
+        # Monotonic per-URI sequence used to discard stale async lint results
+        self._sequences: Dict[str, int] = {}
         logger.info("LSPService initialized")
     
     def get_dialect(self, uri: str) -> str:
@@ -54,7 +58,7 @@ class LSPService:
         uri: str,
         text: str,
         language_id: str = "sql"
-    ) -> List[Diagnostic]:
+    ) -> DiagnosticsParams:
         """
         Handle textDocument/didOpen notification.
         
@@ -64,7 +68,7 @@ class LSPService:
             language_id: Language identifier.
             
         Returns:
-            List of diagnostics.
+            Diagnostics with cache metadata and history comparison.
         """
         self._documents[uri] = text
         logger.info(f"Document opened: {uri}")
@@ -75,7 +79,7 @@ class LSPService:
         self,
         uri: str,
         text: str
-    ) -> List[Diagnostic]:
+    ) -> DiagnosticsParams:
         """
         Handle textDocument/didChange notification.
         
@@ -84,7 +88,7 @@ class LSPService:
             text: New document content.
             
         Returns:
-            List of diagnostics.
+            Diagnostics with cache metadata and history comparison.
         """
         self._documents[uri] = text
         
@@ -103,6 +107,8 @@ class LSPService:
         """
         self._documents.pop(uri, None)
         self._dialects.pop(uri, None)
+        self._sequences.pop(uri, None)
+        diagnostics_cache.clear(uri)
         
         if uri in self._pending_lint:
             self._pending_lint[uri].cancel()
@@ -132,29 +138,94 @@ class LSPService:
         
         return completion_service.get_completions(text, line, character, dialect)
     
-    async def _lint_document(self, uri: str) -> List[Diagnostic]:
+    def _next_sequence(self, uri: str) -> int:
+        """Advance and return the monotonic lint sequence for a URI."""
+        sequence = self._sequences.get(uri, 0) + 1
+        self._sequences[uri] = sequence
+        return sequence
+
+    def _params_from_cache(self, uri: str) -> Optional[DiagnosticsParams]:
+        """Build diagnostics params from the latest cached entry for a URI."""
+        history = diagnostics_cache.get_history(uri)
+        if not history:
+            return None
+
+        latest = history[-1]
+        previous = history[-2] if len(history) > 1 else None
+        comparison = DiagnosticsCache.compare(
+            latest.diagnostics,
+            previous.diagnostics if previous else None,
+        )
+        return DiagnosticsParams(
+            uri=uri,
+            diagnostics=latest.diagnostics,
+            dialect=latest.dialect,
+            digest=latest.digest,
+            timestamp=latest.timestamp,
+            sequence=latest.sequence,
+            comparison=comparison,
+        )
+
+    async def _lint_document(self, uri: str) -> DiagnosticsParams:
         """
-        Lint a document and return diagnostics.
-        
+        Lint a document, cache the result and compare with history.
+
+        A per-URI monotonic sequence guards against concurrent changes:
+        if a newer didOpen/didChange arrived while the lint was running,
+        the stale result is discarded (never cached) and the latest
+        cached state is returned instead.
+
         Args:
             uri: Document URI.
-            
+
         Returns:
-            List of diagnostics.
+            Diagnostics params including digest, timestamp, sequence and
+            comparison against the previous cached version.
         """
         text = self._documents.get(uri, "")
-        if not text.strip():
-            return []
-        
         dialect = self.get_dialect(uri)
-        
-        try:
-            diagnostics = await linter_service.lint(text, dialect)
-            logger.debug(f"Lint completed for {uri}: {len(diagnostics)} issues")
-            return diagnostics
-        except Exception as e:
-            logger.error(f"Lint failed for {uri}: {e}")
-            return []
+        sequence = self._next_sequence(uri)
+
+        diagnostics: List[Diagnostic] = []
+        if text.strip():
+            try:
+                diagnostics = await linter_service.lint(text, dialect)
+                logger.debug(f"Lint completed for {uri}: {len(diagnostics)} issues")
+            except Exception as e:
+                logger.error(f"Lint failed for {uri}: {e}")
+
+        # Stale guard: a newer change superseded this lint while it ran
+        if self._sequences.get(uri) != sequence:
+            logger.info(
+                f"Discarding stale lint result for {uri} (seq={sequence}, "
+                f"latest={self._sequences.get(uri)})"
+            )
+            cached = self._params_from_cache(uri)
+            if cached is not None:
+                return cached
+            return DiagnosticsParams(uri=uri, diagnostics=[], dialect=dialect, sequence=sequence)
+
+        entry, comparison = diagnostics_cache.add(
+            uri=uri,
+            dialect=dialect,
+            content=text,
+            diagnostics=diagnostics,
+            sequence=sequence,
+        )
+
+        return DiagnosticsParams(
+            uri=uri,
+            diagnostics=entry.diagnostics,
+            dialect=entry.dialect,
+            digest=entry.digest,
+            timestamp=entry.timestamp,
+            sequence=entry.sequence,
+            comparison=comparison,
+        )
+
+    def get_diagnostics_history(self, uri: str) -> List[DiagnosticsHistoryEntry]:
+        """Get cached diagnostics history for a URI (oldest first)."""
+        return diagnostics_cache.get_history(uri)
     
     async def process_request(self, request: LSPRequest) -> Optional[LSPResponse]:
         """
@@ -177,11 +248,11 @@ class LSPService:
                 text = params.get("textDocument", {}).get("text", "")
                 language_id = params.get("textDocument", {}).get("languageId", "sql")
                 
-                diagnostics = await self.handle_did_open(uri, text, language_id)
+                diagnostics_params = await self.handle_did_open(uri, text, language_id)
                 
                 return LSPResponse(
                     id=request.id,
-                    result=DiagnosticsParams(uri=uri, diagnostics=diagnostics).model_dump()
+                    result=diagnostics_params.model_dump(exclude_none=True)
                 )
             
             elif method == "textDocument/didChange":
@@ -189,11 +260,11 @@ class LSPService:
                 changes = params.get("contentChanges", [])
                 text = changes[0].get("text", "") if changes else ""
                 
-                diagnostics = await self.handle_did_change(uri, text)
+                diagnostics_params = await self.handle_did_change(uri, text)
                 
                 return LSPResponse(
                     id=request.id,
-                    result=DiagnosticsParams(uri=uri, diagnostics=diagnostics).model_dump()
+                    result=diagnostics_params.model_dump(exclude_none=True)
                 )
             
             elif method == "textDocument/didClose":
@@ -220,8 +291,8 @@ class LSPService:
                 
                 self.set_dialect(uri, dialect)
                 
-                # Re-lint with new dialect
-                diagnostics = await self._lint_document(uri)
+                # Re-lint with new dialect (cached with history comparison)
+                diagnostics_params = await self._lint_document(uri)
                 
                 return LSPResponse(
                     id=request.id,
@@ -229,7 +300,27 @@ class LSPService:
                         "success": True,
                         "dialect": dialect,
                         "uri": uri,
-                        "diagnostics": [d.model_dump() for d in diagnostics]
+                        "diagnostics": [d.model_dump() for d in diagnostics_params.diagnostics],
+                        "digest": diagnostics_params.digest,
+                        "timestamp": diagnostics_params.timestamp,
+                        "sequence": diagnostics_params.sequence,
+                        "comparison": (
+                            diagnostics_params.comparison.model_dump()
+                            if diagnostics_params.comparison else None
+                        ),
+                    }
+                )
+            
+            elif method == "textDocument/diagnosticsHistory":
+                uri = params.get("uri", "")
+                history = self.get_diagnostics_history(uri)
+                
+                return LSPResponse(
+                    id=request.id,
+                    result={
+                        "uri": uri,
+                        "maxEntries": diagnostics_cache.max_entries,
+                        "entries": [entry.model_dump() for entry in history],
                     }
                 )
             

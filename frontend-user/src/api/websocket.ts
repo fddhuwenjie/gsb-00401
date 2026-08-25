@@ -33,6 +33,35 @@ export interface Diagnostic {
   message: string
 }
 
+export interface DiagnosticsComparison {
+  added: Diagnostic[]
+  resolved: Diagnostic[]
+  unchanged: Diagnostic[]
+}
+
+export interface DiagnosticsMeta {
+  dialect?: string
+  digest?: string
+  timestamp?: number
+  sequence?: number
+  comparison?: DiagnosticsComparison
+}
+
+export interface DiagnosticsHistoryEntry {
+  uri: string
+  dialect: string
+  digest: string
+  diagnostics: Diagnostic[]
+  timestamp: number
+  sequence: number
+}
+
+export interface DiagnosticsHistoryResult {
+  uri: string
+  maxEntries: number
+  entries: DiagnosticsHistoryEntry[]
+}
+
 export interface CompletionItem {
   label: string
   kind: number
@@ -49,7 +78,7 @@ export interface WebSocketClientOptions {
   reconnectInterval?: number
   onMessage?: (message: LSPMessage) => void
   onStatusChange?: (status: ConnectionStatus) => void
-  onDiagnostics?: (uri: string, diagnostics: Diagnostic[]) => void
+  onDiagnostics?: (uri: string, diagnostics: Diagnostic[], meta?: DiagnosticsMeta) => void
   onCompletion?: (items: CompletionItem[]) => void
 }
 
@@ -69,7 +98,7 @@ export class WebSocketClient {
 
   private onMessage?: (message: LSPMessage) => void
   private onStatusChange?: (status: ConnectionStatus) => void
-  private onDiagnostics?: (uri: string, diagnostics: Diagnostic[]) => void
+  private onDiagnostics?: (uri: string, diagnostics: Diagnostic[], meta?: DiagnosticsMeta) => void
   private onCompletion?: (items: CompletionItem[]) => void
 
   constructor(options: WebSocketClientOptions) {
@@ -161,8 +190,23 @@ export class WebSocketClient {
 
       // Handle diagnostics in result (before resolving pending request)
       if (message.result && typeof message.result === 'object' && 'diagnostics' in (message.result as object)) {
-        const result = message.result as { uri: string; diagnostics: Diagnostic[] }
-        this.onDiagnostics?.(result.uri, result.diagnostics)
+        const result = message.result as {
+          uri: string
+          diagnostics: Diagnostic[]
+          dialect?: string
+          digest?: string
+          timestamp?: number
+          sequence?: number
+          comparison?: DiagnosticsComparison
+        }
+        const meta: DiagnosticsMeta = {
+          dialect: result.dialect,
+          digest: result.digest,
+          timestamp: result.timestamp,
+          sequence: result.sequence,
+          comparison: result.comparison,
+        }
+        this.onDiagnostics?.(result.uri, result.diagnostics, meta)
       }
 
       // Handle completion response in result
@@ -270,6 +314,14 @@ export class WebSocketClient {
       uri,
       dialect,
     })
+  }
+
+  async requestDiagnosticsHistory(uri: string): Promise<DiagnosticsHistoryResult> {
+    const result = await this.sendRequest('textDocument/diagnosticsHistory', {
+      uri,
+    }) as DiagnosticsHistoryResult
+
+    return result
   }
 
   getStatus(): ConnectionStatus {

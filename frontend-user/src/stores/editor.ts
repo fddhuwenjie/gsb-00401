@@ -3,7 +3,12 @@
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { Diagnostic } from '@/api/websocket'
+import type {
+  Diagnostic,
+  DiagnosticsComparison,
+  DiagnosticsHistoryEntry,
+  DiagnosticsMeta,
+} from '@/api/websocket'
 
 export type SqlDialect = 'ansi' | 'sparksql' | 'hive'
 
@@ -23,6 +28,9 @@ export const useEditorStore = defineStore('editor', () => {
   const cursorPosition = ref({ line: 1, column: 1 })
   const isLinting = ref(false)
   const documentUri = ref('file:///editor.sql')
+  const diagnosticsMeta = ref<DiagnosticsMeta | null>(null)
+  const comparison = ref<DiagnosticsComparison | null>(null)
+  const diagnosticsHistory = ref<DiagnosticsHistoryEntry[]>([])
 
   // Getters
   const errorCount = computed(() => 
@@ -64,8 +72,67 @@ export const useEditorStore = defineStore('editor', () => {
     isLinting.value = false
   }
 
+  function setDiagnosticsWithMeta(newDiagnostics: Diagnostic[], meta?: DiagnosticsMeta) {
+    setDiagnostics(newDiagnostics)
+    if (meta) {
+      diagnosticsMeta.value = {
+        dialect: meta.dialect,
+        digest: meta.digest,
+        timestamp: meta.timestamp,
+        sequence: meta.sequence,
+      }
+      comparison.value = meta.comparison ?? null
+    }
+  }
+
+  /**
+   * Apply a diagnostics response, ignoring results for other documents or
+   * for versions older than the one currently displayed.
+   *
+   * Returns true when the result was applied.
+   */
+  function applyDiagnosticsResult(
+    uri: string,
+    newDiagnostics: Diagnostic[],
+    meta?: DiagnosticsMeta
+  ): boolean {
+    if (uri !== documentUri.value) {
+      return false
+    }
+    const currentSequence = diagnosticsMeta.value?.sequence
+    if (
+      meta?.sequence !== undefined &&
+      currentSequence !== undefined &&
+      meta.sequence < currentSequence
+    ) {
+      return false
+    }
+    setDiagnosticsWithMeta(newDiagnostics, meta)
+    return true
+  }
+
+  /**
+   * Apply a history response only when it belongs to the current document,
+   * preventing async history replies from mismatching current diagnostics.
+   *
+   * Returns true when the history was applied.
+   */
+  function applyDiagnosticsHistory(uri: string, history: DiagnosticsHistoryEntry[]): boolean {
+    if (uri !== documentUri.value) {
+      return false
+    }
+    diagnosticsHistory.value = history
+    return true
+  }
+
+  function setDiagnosticsHistory(history: DiagnosticsHistoryEntry[]) {
+    diagnosticsHistory.value = history
+  }
+
   function clearDiagnostics() {
     diagnostics.value = []
+    diagnosticsMeta.value = null
+    comparison.value = null
   }
 
   function setCursorPosition(line: number, column: number) {
@@ -86,6 +153,9 @@ export const useEditorStore = defineStore('editor', () => {
     diagnostics.value = []
     cursorPosition.value = { line: 1, column: 1 }
     isLinting.value = false
+    diagnosticsMeta.value = null
+    comparison.value = null
+    diagnosticsHistory.value = []
   }
 
   return {
@@ -96,6 +166,9 @@ export const useEditorStore = defineStore('editor', () => {
     cursorPosition,
     isLinting,
     documentUri,
+    diagnosticsMeta,
+    comparison,
+    diagnosticsHistory,
 
     // Getters
     errorCount,
@@ -108,6 +181,10 @@ export const useEditorStore = defineStore('editor', () => {
     setContent,
     setDialect,
     setDiagnostics,
+    setDiagnosticsWithMeta,
+    applyDiagnosticsResult,
+    applyDiagnosticsHistory,
+    setDiagnosticsHistory,
     clearDiagnostics,
     setCursorPosition,
     setLinting,

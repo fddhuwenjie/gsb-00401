@@ -2,6 +2,7 @@
 Unit tests for LinterService.
 """
 import pytest
+from concurrent.futures import ThreadPoolExecutor
 from app.services.linter_service import LinterService, linter_service
 from app.models import DiagnosticSeverity
 from app.core.exceptions import InvalidDialectException, LintTimeoutException
@@ -154,3 +155,5 @@ class TestLinterServiceSingleton:
         """Test singleton can be shutdown."""
         # Should not raise
         linter_service.shutdown()
+        # Restore the executor so later tests reusing the singleton still work
+        linter_service._executor = ThreadPoolExecutor(max_workers=4)

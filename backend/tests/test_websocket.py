@@ -423,3 +423,175 @@ class TestHTTPEndpoints:
         assert "ansi" in data["dialects"]
         assert "sparksql" in data["dialects"]
         assert "hive" in data["dialects"]
+
+
+class TestDiagnosticsCacheWebSocket:
+    """WebSocket tests for diagnostics caching, history and comparison."""
+    
+    @pytest.fixture(autouse=True)
+    def clear_cache(self):
+        """Isolate tests from shared singleton cache state."""
+        from app.services import diagnostics_cache
+        diagnostics_cache.clear_all()
+        yield
+        diagnostics_cache.clear_all()
+    
+    @staticmethod
+    def _did_open(request_id: int, uri: str, text: str) -> dict:
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "sql",
+                    "text": text,
+                }
+            },
+        }
+    
+    @staticmethod
+    def _did_change(request_id: int, uri: str, text: str) -> dict:
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri},
+                "contentChanges": [{"text": text}],
+            },
+        }
+    
+    def test_did_open_response_includes_cache_metadata(self):
+        """didOpen result carries digest, timestamp, sequence and comparison."""
+        uri = "file:///ws-cache-open.sql"
+        client = TestClient(app)
+        
+        with client.websocket_connect("/ws?client_id=ws-cache-1") as websocket:
+            websocket.receive_json()  # welcome
+            websocket.send_json(self._did_open(1, uri, "SELECT 1"))
+            
+            response = websocket.receive_json()
+            
+            assert response["id"] == 1
+            result = response["result"]
+            assert result["uri"] == uri
+            assert "diagnostics" in result
+            assert result["dialect"] == "ansi"
+            assert isinstance(result["digest"], str) and result["digest"]
+            assert isinstance(result["timestamp"], (int, float))
+            assert result["sequence"] == 1
+            comparison = result["comparison"]
+            assert comparison["resolved"] == []
+            assert comparison["unchanged"] == []
+            assert len(comparison["added"]) == len(result["diagnostics"])
+    
+    def test_did_change_comparison_against_previous(self):
+        """didChange comparison reports added/resolved vs the previous version."""
+        uri = "file:///ws-cache-compare.sql"
+        client = TestClient(app)
+        
+        with client.websocket_connect("/ws?client_id=ws-cache-2") as websocket:
+            websocket.receive_json()  # welcome
+            
+            # v1: invalid SQL produces a parse error
+            websocket.send_json(self._did_open(1, uri, "SELEC * FORM users"))
+            v1 = websocket.receive_json()["result"]
+            assert len(v1["diagnostics"]) > 0
+            
+            # v2: fixed SQL, previous problems should be resolved
+            websocket.send_json(self._did_change(2, uri, "SELECT id FROM users"))
+            v2 = websocket.receive_json()["result"]
+            
+            assert v2["sequence"] == 2
+            assert v2["digest"] != v1["digest"]
+            comparison = v2["comparison"]
+            assert len(comparison["resolved"]) > 0
+            resolved_codes = [d.get("code") or "" for d in comparison["resolved"]]
+            assert any(code.startswith("PRS") for code in resolved_codes)
+    
+    def test_diagnostics_history_method(self):
+        """textDocument/diagnosticsHistory returns cached entries oldest first."""
+        uri = "file:///ws-cache-history.sql"
+        client = TestClient(app)
+        
+        with client.websocket_connect("/ws?client_id=ws-cache-3") as websocket:
+            websocket.receive_json()  # welcome
+            
+            websocket.send_json(self._did_open(1, uri, "SELECT 1"))
+            websocket.receive_json()
+            websocket.send_json(self._did_change(2, uri, "SELECT 2"))
+            websocket.receive_json()
+            websocket.send_json(self._did_change(3, uri, "SELECT 3"))
+            websocket.receive_json()
+            
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/diagnosticsHistory",
+                "params": {"uri": uri},
+            })
+            
+            response = websocket.receive_json()
+            
+            assert response["id"] == 4
+            result = response["result"]
+            assert result["uri"] == uri
+            assert result["maxEntries"] == 10
+            entries = result["entries"]
+            assert len(entries) == 3
+            # Oldest first, monotonically increasing sequence
+            assert [e["sequence"] for e in entries] == [1, 2, 3]
+            for entry in entries:
+                assert entry["uri"] == uri
+                assert entry["dialect"] == "ansi"
+                assert isinstance(entry["digest"], str)
+                assert isinstance(entry["timestamp"], (int, float))
+                assert "diagnostics" in entry
+    
+    def test_diagnostics_history_capped_at_ten(self):
+        """History keeps at most the 10 most recent entries per URI."""
+        uri = "file:///ws-cache-cap.sql"
+        client = TestClient(app)
+        
+        with client.websocket_connect("/ws?client_id=ws-cache-4") as websocket:
+            websocket.receive_json()  # welcome
+            
+            websocket.send_json(self._did_open(1, uri, "SELECT 0"))
+            websocket.receive_json()
+            for i in range(1, 13):
+                websocket.send_json(self._did_change(i + 1, uri, f"SELECT {i}"))
+                websocket.receive_json()
+            
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "textDocument/diagnosticsHistory",
+                "params": {"uri": uri},
+            })
+            
+            result = websocket.receive_json()["result"]
+            entries = result["entries"]
+            
+            assert len(entries) == 10
+            # 13 versions total (1 open + 12 changes); newest 10 retained
+            assert [e["sequence"] for e in entries] == list(range(4, 14))
+    
+    def test_diagnostics_history_unknown_uri_returns_empty(self):
+        """History query for an unseen URI returns an empty entry list."""
+        client = TestClient(app)
+        
+        with client.websocket_connect("/ws?client_id=ws-cache-5") as websocket:
+            websocket.receive_json()  # welcome
+            
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "textDocument/diagnosticsHistory",
+                "params": {"uri": "file:///never-seen.sql"},
+            })
+            
+            result = websocket.receive_json()["result"]
+            assert result["entries"] == []
+            assert result["maxEntries"] == 10

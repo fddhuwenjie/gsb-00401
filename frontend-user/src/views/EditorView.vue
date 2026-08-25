@@ -84,7 +84,7 @@ import DialectSelector from '@/components/DialectSelector.vue'
 
 import { useEditorStore } from '@/stores/editor'
 import { useConnectionStore } from '@/stores/connection'
-import { createWebSocketClient, type CompletionItem, type Diagnostic } from '@/api/websocket'
+import { createWebSocketClient, type CompletionItem, type Diagnostic, type DiagnosticsMeta } from '@/api/websocket'
 import type { SqlDialect } from '@/stores/editor'
 
 const editorStore = useEditorStore()
@@ -113,9 +113,16 @@ const wsClient = createWebSocketClient({
       message.warning('与 LSP 服务器断开连接')
     }
   },
-  onDiagnostics: (_uri: string, diagnostics: Diagnostic[]) => {
-    editorStore.setDiagnostics(diagnostics)
+  onDiagnostics: (uri: string, diagnostics: Diagnostic[], meta?: DiagnosticsMeta) => {
+    // Ignore responses for other documents or older versions
+    const applied = editorStore.applyDiagnosticsResult(uri, diagnostics, meta)
+    if (!applied) return
     editorStore.setLinting(false)
+    // Fetch history for the URI this response belongs to (best effort);
+    // the store re-validates the URI before applying it
+    wsClient.requestDiagnosticsHistory(uri)
+      .then((result) => editorStore.applyDiagnosticsHistory(result.uri, result.entries))
+      .catch(() => {})
   },
 })
 

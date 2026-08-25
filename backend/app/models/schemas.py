@@ -1,6 +1,7 @@
 """
 Pydantic schemas for LSP protocol messages.
 """
+from datetime import datetime, timezone
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field
@@ -107,10 +108,37 @@ class LSPResponse(LSPMessage):
     error: Optional[Dict[str, Any]] = None
 
 
+class DiagnosticsComparison(BaseModel):
+    """Diff of diagnostics between the current and previous cached version."""
+    added: List[Diagnostic] = Field(default_factory=list, description="New problems")
+    resolved: List[Diagnostic] = Field(default_factory=list, description="Problems that disappeared")
+    unchanged: List[Diagnostic] = Field(default_factory=list, description="Problems still present")
+
+
+class DiagnosticsHistoryEntry(BaseModel):
+    """A cached diagnostics snapshot for a document version."""
+    uri: str
+    dialect: str
+    digest: str = Field(..., description="SHA-256 digest (truncated) of the document content")
+    diagnostics: List[Diagnostic]
+    timestamp: float = Field(..., description="Unix epoch seconds when diagnostics were produced")
+    sequence: int = Field(..., description="Monotonic per-URI lint sequence number")
+
+    @property
+    def produced_at(self) -> datetime:
+        """Timestamp as a timezone-aware datetime."""
+        return datetime.fromtimestamp(self.timestamp, tz=timezone.utc)
+
+
 class DiagnosticsParams(BaseModel):
     """Parameters for publishDiagnostics notification."""
     uri: str
     diagnostics: List[Diagnostic]
+    dialect: Optional[str] = None
+    digest: Optional[str] = None
+    timestamp: Optional[float] = None
+    sequence: Optional[int] = None
+    comparison: Optional[DiagnosticsComparison] = None
 
 
 class CompletionParams(BaseModel):
@@ -137,6 +165,8 @@ __all__ = [
     "LSPRequest",
     "LSPResponse",
     "DiagnosticsParams",
+    "DiagnosticsComparison",
+    "DiagnosticsHistoryEntry",
     "CompletionParams",
     "SetDialectParams",
 ]
