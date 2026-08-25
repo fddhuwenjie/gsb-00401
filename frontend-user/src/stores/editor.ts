@@ -3,7 +3,12 @@
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { Diagnostic } from '@/api/websocket'
+import type {
+  Diagnostic,
+  DiagnosticsComparison,
+  DiagnosticsResult,
+  DiagnosticsSnapshotSummary,
+} from '@/api/websocket'
 
 export type SqlDialect = 'ansi' | 'sparksql' | 'hive'
 
@@ -23,6 +28,12 @@ export const useEditorStore = defineStore('editor', () => {
   const cursorPosition = ref({ line: 1, column: 1 })
   const isLinting = ref(false)
   const documentUri = ref('file:///editor.sql')
+
+  // Diagnostics history / comparison state
+  const comparison = ref<DiagnosticsComparison | null>(null)
+  const currentSequence = ref<number | null>(null)
+  const diagnosticsCreatedAt = ref<number | null>(null)
+  const history = ref<DiagnosticsSnapshotSummary[]>([])
 
   // Getters
   const errorCount = computed(() => 
@@ -64,8 +75,51 @@ export const useEditorStore = defineStore('editor', () => {
     isLinting.value = false
   }
 
+  /**
+   * Apply a diagnostics result, guarding against out-of-order / stale updates.
+   *
+   * A result is ignored when:
+   * - it targets a different document URI than the active one, or
+   * - its sequence is not newer than the sequence already applied.
+   *
+   * Returns true when the result was applied.
+   */
+  function applyDiagnosticsResult(result: DiagnosticsResult): boolean {
+    if (result.uri && result.uri !== documentUri.value) {
+      return false
+    }
+
+    const incomingSeq = result.sequence ?? null
+    if (
+      incomingSeq !== null &&
+      currentSequence.value !== null &&
+      incomingSeq <= currentSequence.value
+    ) {
+      return false
+    }
+
+    diagnostics.value = result.diagnostics
+    comparison.value = result.comparison ?? null
+    currentSequence.value = incomingSeq
+    diagnosticsCreatedAt.value = result.created_at ?? null
+    isLinting.value = false
+    return true
+  }
+
+  function setHistory(uri: string, snapshots: DiagnosticsSnapshotSummary[]) {
+    // Ignore history that belongs to a stale document.
+    if (uri && uri !== documentUri.value) {
+      return
+    }
+    history.value = snapshots
+  }
+
   function clearDiagnostics() {
     diagnostics.value = []
+    comparison.value = null
+    currentSequence.value = null
+    diagnosticsCreatedAt.value = null
+    history.value = []
   }
 
   function setCursorPosition(line: number, column: number) {
@@ -86,6 +140,10 @@ export const useEditorStore = defineStore('editor', () => {
     diagnostics.value = []
     cursorPosition.value = { line: 1, column: 1 }
     isLinting.value = false
+    comparison.value = null
+    currentSequence.value = null
+    diagnosticsCreatedAt.value = null
+    history.value = []
   }
 
   return {
@@ -96,6 +154,10 @@ export const useEditorStore = defineStore('editor', () => {
     cursorPosition,
     isLinting,
     documentUri,
+    comparison,
+    currentSequence,
+    diagnosticsCreatedAt,
+    history,
 
     // Getters
     errorCount,
@@ -108,6 +170,8 @@ export const useEditorStore = defineStore('editor', () => {
     setContent,
     setDialect,
     setDiagnostics,
+    applyDiagnosticsResult,
+    setHistory,
     clearDiagnostics,
     setCursorPosition,
     setLinting,

@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useEditorStore } from '@/stores/editor'
 import { useConnectionStore } from '@/stores/connection'
-import type { Diagnostic } from '@/api/websocket'
+import type { Diagnostic, DiagnosticsResult } from '@/api/websocket'
 
 describe('EditorStore', () => {
   beforeEach(() => {
@@ -91,6 +91,86 @@ describe('EditorStore', () => {
       store.setLinting(true)
       store.setDiagnostics([])
       expect(store.isLinting).toBe(false)
+    })
+  })
+
+  describe('applyDiagnosticsResult', () => {
+    function makeResult(overrides: Partial<DiagnosticsResult> = {}): DiagnosticsResult {
+      return {
+        uri: 'file:///editor.sql',
+        diagnostics: [
+          { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, severity: 1, message: 'E', source: 'sqlfluff' },
+        ],
+        sequence: 1,
+        created_at: 1000,
+        content_digest: 'abc',
+        comparison: { added: [], removed: [], persisted: [], has_previous: false },
+        ...overrides,
+      }
+    }
+
+    it('should apply a fresh result and store metadata', () => {
+      const store = useEditorStore()
+      const applied = store.applyDiagnosticsResult(makeResult())
+      expect(applied).toBe(true)
+      expect(store.diagnostics.length).toBe(1)
+      expect(store.currentSequence).toBe(1)
+      expect(store.diagnosticsCreatedAt).toBe(1000)
+      expect(store.comparison?.has_previous).toBe(false)
+    })
+
+    it('should ignore results for a different document URI', () => {
+      const store = useEditorStore()
+      store.applyDiagnosticsResult(makeResult())
+      const applied = store.applyDiagnosticsResult(
+        makeResult({ uri: 'file:///other.sql', sequence: 5, diagnostics: [] })
+      )
+      expect(applied).toBe(false)
+      // State unchanged from the first (valid) apply
+      expect(store.currentSequence).toBe(1)
+      expect(store.diagnostics.length).toBe(1)
+    })
+
+    it('should ignore stale (older-or-equal sequence) results', () => {
+      const store = useEditorStore()
+      store.applyDiagnosticsResult(makeResult({ sequence: 5 }))
+      // Older async lint finishing late must not overwrite newer result
+      const applied = store.applyDiagnosticsResult(
+        makeResult({ sequence: 3, diagnostics: [] })
+      )
+      expect(applied).toBe(false)
+      expect(store.currentSequence).toBe(5)
+      expect(store.diagnostics.length).toBe(1)
+    })
+
+    it('should apply a newer sequence over an older one', () => {
+      const store = useEditorStore()
+      store.applyDiagnosticsResult(makeResult({ sequence: 3 }))
+      const applied = store.applyDiagnosticsResult(
+        makeResult({ sequence: 4, diagnostics: [] })
+      )
+      expect(applied).toBe(true)
+      expect(store.currentSequence).toBe(4)
+      expect(store.diagnostics.length).toBe(0)
+    })
+  })
+
+  describe('setHistory', () => {
+    it('should store history snapshots for the active document', () => {
+      const store = useEditorStore()
+      store.setHistory('file:///editor.sql', [
+        { sequence: 1, created_at: 1000, content_digest: 'a', dialect: 'ansi', diagnostic_count: 2 },
+        { sequence: 2, created_at: 2000, content_digest: 'b', dialect: 'ansi', diagnostic_count: 1 },
+      ])
+      expect(store.history.length).toBe(2)
+    })
+
+    it('should ignore history for a different document URI', () => {
+      const store = useEditorStore()
+      store.setHistory('file:///other.sql', [
+        { sequence: 1, created_at: 1000, content_digest: 'a', dialect: 'ansi', diagnostic_count: 2 },
+      ])
+      expect(store.history.length).toBe(0)
     })
   })
 

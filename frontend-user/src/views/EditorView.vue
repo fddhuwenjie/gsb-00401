@@ -84,7 +84,7 @@ import DialectSelector from '@/components/DialectSelector.vue'
 
 import { useEditorStore } from '@/stores/editor'
 import { useConnectionStore } from '@/stores/connection'
-import { createWebSocketClient, type CompletionItem, type Diagnostic } from '@/api/websocket'
+import { createWebSocketClient, type CompletionItem, type DiagnosticsResult } from '@/api/websocket'
 import type { SqlDialect } from '@/stores/editor'
 
 const editorStore = useEditorStore()
@@ -113,11 +113,29 @@ const wsClient = createWebSocketClient({
       message.warning('与 LSP 服务器断开连接')
     }
   },
-  onDiagnostics: (_uri: string, diagnostics: Diagnostic[]) => {
-    editorStore.setDiagnostics(diagnostics)
+  onDiagnostics: (result: DiagnosticsResult) => {
+    // applyDiagnosticsResult ignores stale/out-of-order results (older
+    // sequence or a different document URI) so a slow async lint that
+    // finishes late cannot overwrite a newer result.
+    const applied = editorStore.applyDiagnosticsResult(result)
     editorStore.setLinting(false)
+    if (applied) {
+      // Refresh history after a newer result lands.
+      refreshHistory()
+    }
   },
 })
+
+// Fetch the recent diagnostics history for the active document.
+async function refreshHistory() {
+  if (!connectionStore.isConnected) return
+  try {
+    const result = await wsClient.requestHistory(editorStore.documentUri)
+    editorStore.setHistory(result.uri, result.snapshots)
+  } catch (error) {
+    console.error('Failed to fetch diagnostics history:', error)
+  }
+}
 
 // Handle content changes
 async function handleContentChange(content: string) {

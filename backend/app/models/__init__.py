@@ -14,6 +14,10 @@ from .schemas import (
     LSPRequest,
     LSPResponse,
     DiagnosticsParams,
+    DiagnosticChange,
+    DiagnosticsComparison,
+    DiagnosticsSnapshotSummary,
+    DiagnosticsHistoryParams,
     CompletionParams,
     SetDialectParams,
 )
@@ -31,6 +35,10 @@ __all__ = [
     "LSPRequest",
     "LSPResponse",
     "DiagnosticsParams",
+    "DiagnosticChange",
+    "DiagnosticsComparison",
+    "DiagnosticsSnapshotSummary",
+    "DiagnosticsHistoryParams",
     "CompletionParams",
     "SetDialectParams",
 ]
