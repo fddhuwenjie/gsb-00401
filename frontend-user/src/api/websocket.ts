@@ -33,6 +33,39 @@ export interface Diagnostic {
   message: string
 }
 
+export interface DiagnosticsComparison {
+  added: Diagnostic[]
+  removed: Diagnostic[]
+  persisted: Diagnostic[]
+  previous_sequence?: number | null
+  previous_created_at?: number | null
+  has_previous: boolean
+}
+
+/** Full diagnostics result payload (superset of the legacy {uri, diagnostics}). */
+export interface DiagnosticsResult {
+  uri: string
+  diagnostics: Diagnostic[]
+  dialect?: string
+  sequence?: number
+  created_at?: number
+  content_digest?: string
+  comparison?: DiagnosticsComparison
+}
+
+export interface DiagnosticsSnapshotSummary {
+  sequence: number
+  created_at: number
+  content_digest: string
+  dialect: string
+  diagnostic_count: number
+}
+
+export interface DiagnosticsHistoryResult {
+  uri: string
+  snapshots: DiagnosticsSnapshotSummary[]
+}
+
 export interface CompletionItem {
   label: string
   kind: number
@@ -49,7 +82,7 @@ export interface WebSocketClientOptions {
   reconnectInterval?: number
   onMessage?: (message: LSPMessage) => void
   onStatusChange?: (status: ConnectionStatus) => void
-  onDiagnostics?: (uri: string, diagnostics: Diagnostic[]) => void
+  onDiagnostics?: (result: DiagnosticsResult) => void
   onCompletion?: (items: CompletionItem[]) => void
 }
 
@@ -69,7 +102,7 @@ export class WebSocketClient {
 
   private onMessage?: (message: LSPMessage) => void
   private onStatusChange?: (status: ConnectionStatus) => void
-  private onDiagnostics?: (uri: string, diagnostics: Diagnostic[]) => void
+  private onDiagnostics?: (result: DiagnosticsResult) => void
   private onCompletion?: (items: CompletionItem[]) => void
 
   constructor(options: WebSocketClientOptions) {
@@ -161,8 +194,7 @@ export class WebSocketClient {
 
       // Handle diagnostics in result (before resolving pending request)
       if (message.result && typeof message.result === 'object' && 'diagnostics' in (message.result as object)) {
-        const result = message.result as { uri: string; diagnostics: Diagnostic[] }
-        this.onDiagnostics?.(result.uri, result.diagnostics)
+        this.onDiagnostics?.(message.result as DiagnosticsResult)
       }
 
       // Handle completion response in result
@@ -186,8 +218,7 @@ export class WebSocketClient {
 
       // Handle notifications
       if (message.method === 'textDocument/publishDiagnostics') {
-        const params = message.params as { uri: string; diagnostics: Diagnostic[] }
-        this.onDiagnostics?.(params.uri, params.diagnostics)
+        this.onDiagnostics?.(message.params as unknown as DiagnosticsResult)
       }
     } catch (error) {
       console.error('[WebSocket] Failed to parse message:', error)
@@ -270,6 +301,14 @@ export class WebSocketClient {
       uri,
       dialect,
     })
+  }
+
+  async requestHistory(uri: string): Promise<DiagnosticsHistoryResult> {
+    const result = await this.sendRequest('diagnostics/history', {
+      uri,
+    }) as DiagnosticsHistoryResult
+
+    return result
   }
 
   getStatus(): ConnectionStatus {

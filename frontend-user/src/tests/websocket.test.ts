@@ -151,6 +151,77 @@ describe('WebSocketClient', () => {
 
     expect(onDiagnostics).toHaveBeenCalled()
   })
+
+  it('should pass full diagnostics result including cache metadata', async () => {
+    const onDiagnostics = vi.fn()
+    const options: WebSocketClientOptions = {
+      url: 'ws://localhost:8000/ws',
+      onDiagnostics,
+    }
+
+    client = new WebSocketClient(options)
+    client.connect()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const mockWs = (client as unknown as { ws: MockWebSocket }).ws
+    mockWs.onmessage?.({
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          uri: 'file:///test.sql',
+          diagnostics: [],
+          sequence: 7,
+          created_at: 1234.5,
+          content_digest: 'deadbeef',
+          dialect: 'ansi',
+          comparison: { added: [], removed: [], persisted: [], has_previous: true, previous_sequence: 6 },
+        },
+      }),
+    })
+
+    expect(onDiagnostics).toHaveBeenCalledWith(
+      expect.objectContaining({
+        uri: 'file:///test.sql',
+        sequence: 7,
+        content_digest: 'deadbeef',
+        comparison: expect.objectContaining({ has_previous: true, previous_sequence: 6 }),
+      })
+    )
+  })
+
+  it('should resolve requestHistory with snapshots', async () => {
+    const options: WebSocketClientOptions = {
+      url: 'ws://localhost:8000/ws',
+    }
+
+    client = new WebSocketClient(options)
+    client.connect()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    const mockWs = (client as unknown as { ws: MockWebSocket }).ws
+    const historyPromise = client.requestHistory('file:///test.sql')
+
+    // The client assigns incremental ids starting at 1 for the first request.
+    mockWs.onmessage?.({
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          uri: 'file:///test.sql',
+          snapshots: [
+            { sequence: 1, created_at: 1000, content_digest: 'a', dialect: 'ansi', diagnostic_count: 2 },
+            { sequence: 2, created_at: 2000, content_digest: 'b', dialect: 'ansi', diagnostic_count: 1 },
+          ],
+        },
+      }),
+    })
+
+    const result = await historyPromise
+    expect(result.uri).toBe('file:///test.sql')
+    expect(result.snapshots.length).toBe(2)
+    expect(result.snapshots[1].sequence).toBe(2)
+  })
 })
 
 describe('WebSocketClient reconnection', () => {

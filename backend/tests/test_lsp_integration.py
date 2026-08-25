@@ -214,6 +214,162 @@ class TestLSPServiceIntegration:
             assert "message" in response["error"]
 
 
+class TestDiagnosticsCacheOverWebSocket:
+    """WebSocket-level tests for diagnostics caching and history comparison."""
+
+    @pytest.fixture
+    def client(self):
+        return TestClient(app)
+
+    def test_didopen_result_includes_cache_metadata(self, client):
+        """didOpen result should carry sequence, created_at, digest, comparison."""
+        with client.websocket_connect("/ws") as websocket:
+            websocket.receive_json()  # init
+
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": "file:///cache.sql",
+                        "languageId": "sql",
+                        "text": "selec * from users"
+                    }
+                }
+            })
+
+            response = websocket.receive_json()
+            result = response["result"]
+
+            # Backward-compatible core fields
+            assert result["uri"] == "file:///cache.sql"
+            assert isinstance(result["diagnostics"], list)
+
+            # New optional metadata
+            assert result["sequence"] is not None
+            assert result["created_at"] is not None
+            assert result["content_digest"] is not None
+            assert result["dialect"] == "ansi"
+
+            # First snapshot: comparison has no previous version
+            comparison = result["comparison"]
+            assert comparison["has_previous"] is False
+            assert comparison["removed"] == []
+
+    def test_didchange_produces_comparison(self, client):
+        """A change after an open should produce added/removed/persisted buckets."""
+        uri = "file:///compare.sql"
+        with client.websocket_connect("/ws") as websocket:
+            websocket.receive_json()  # init
+
+            # Open with clearly-invalid SQL
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "sql",
+                        "text": "selec * form users"
+                    }
+                }
+            })
+            first = websocket.receive_json()["result"]
+            first_seq = first["sequence"]
+
+            # Change to different (still lintable) SQL
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "contentChanges": [{"text": "select id from users"}]
+                }
+            })
+            second = websocket.receive_json()["result"]
+
+            # Sequence must advance monotonically
+            assert second["sequence"] > first_seq
+
+            comparison = second["comparison"]
+            assert comparison["has_previous"] is True
+            assert comparison["previous_sequence"] == first_seq
+            # Every current diagnostic is either added or persisted
+            assert isinstance(comparison["added"], list)
+            assert isinstance(comparison["persisted"], list)
+
+    def test_history_request_returns_snapshots(self, client):
+        """diagnostics/history should return up to the last 10 snapshots."""
+        uri = "file:///history.sql"
+        with client.websocket_connect("/ws") as websocket:
+            websocket.receive_json()  # init
+
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "sql",
+                        "text": "select 1"
+                    }
+                }
+            })
+            websocket.receive_json()
+
+            # Two more changes -> three snapshots total
+            for i, text in enumerate(["select 2", "select 3"], start=2):
+                websocket.send_json({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "contentChanges": [{"text": text}]
+                    }
+                })
+                websocket.receive_json()
+
+            # Request history
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "diagnostics/history",
+                "params": {"uri": uri}
+            })
+            response = websocket.receive_json()
+            result = response["result"]
+
+            assert result["uri"] == uri
+            assert len(result["snapshots"]) == 3
+            # Snapshots ordered oldest -> newest by sequence
+            seqs = [s["sequence"] for s in result["snapshots"]]
+            assert seqs == sorted(seqs)
+            for snapshot in result["snapshots"]:
+                assert "created_at" in snapshot
+                assert "content_digest" in snapshot
+                assert "dialect" in snapshot
+                assert "diagnostic_count" in snapshot
+
+    def test_history_empty_for_unknown_uri(self, client):
+        """History for a never-seen URI should be empty, not an error."""
+        with client.websocket_connect("/ws") as websocket:
+            websocket.receive_json()  # init
+
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "diagnostics/history",
+                "params": {"uri": "file:///never-opened.sql"}
+            })
+            response = websocket.receive_json()
+            assert response["result"]["snapshots"] == []
+
+
 class TestLinterServiceIntegration:
     """Integration tests for linter service."""
     

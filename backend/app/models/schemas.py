@@ -107,10 +107,59 @@ class LSPResponse(LSPMessage):
     error: Optional[Dict[str, Any]] = None
 
 
+class DiagnosticChange(BaseModel):
+    """A single diagnostic annotated with its change state vs the previous version."""
+    diagnostic: Diagnostic
+    fingerprint: str
+
+
+class DiagnosticsComparison(BaseModel):
+    """
+    Comparison between the current diagnostics snapshot and the previous one.
+
+    Buckets are computed from diagnostic fingerprints:
+    - ``added``: present now but not in the previous version.
+    - ``removed``: present in the previous version but gone now.
+    - ``persisted``: present in both versions.
+    """
+    added: List[Diagnostic] = Field(default_factory=list)
+    removed: List[Diagnostic] = Field(default_factory=list)
+    persisted: List[Diagnostic] = Field(default_factory=list)
+    previous_sequence: Optional[int] = None
+    previous_created_at: Optional[float] = None
+    has_previous: bool = False
+
+
 class DiagnosticsParams(BaseModel):
-    """Parameters for publishDiagnostics notification."""
+    """
+    Parameters for publishDiagnostics notification.
+
+    The core ``uri``/``diagnostics`` fields are unchanged for backward
+    compatibility; the remaining fields are optional additions that describe
+    the cached snapshot and its comparison against the previous version.
+    """
     uri: str
     diagnostics: List[Diagnostic]
+    dialect: Optional[str] = None
+    sequence: Optional[int] = None
+    created_at: Optional[float] = None
+    content_digest: Optional[str] = None
+    comparison: Optional[DiagnosticsComparison] = None
+
+
+class DiagnosticsSnapshotSummary(BaseModel):
+    """Lightweight summary of a cached diagnostics snapshot for history views."""
+    sequence: int
+    created_at: float
+    content_digest: str
+    dialect: str
+    diagnostic_count: int
+
+
+class DiagnosticsHistoryParams(BaseModel):
+    """Result payload for a diagnostics/history request."""
+    uri: str
+    snapshots: List[DiagnosticsSnapshotSummary] = Field(default_factory=list)
 
 
 class CompletionParams(BaseModel):
@@ -137,6 +186,10 @@ __all__ = [
     "LSPRequest",
     "LSPResponse",
     "DiagnosticsParams",
+    "DiagnosticChange",
+    "DiagnosticsComparison",
+    "DiagnosticsSnapshotSummary",
+    "DiagnosticsHistoryParams",
     "CompletionParams",
     "SetDialectParams",
 ]
