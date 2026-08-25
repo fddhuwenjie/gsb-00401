@@ -44,7 +44,11 @@
       <!-- Diagnostics Panel -->
       <transition name="slide-up">
         <div v-if="showDiagnostics" class="diagnostics-container">
-          <DiagnosticsPanel @close="showDiagnostics = false" @goto="gotoPosition" />
+          <DiagnosticsPanel
+            @close="showDiagnostics = false"
+            @goto="gotoPosition"
+            @request-history="loadDiagnosticsHistory"
+          />
         </div>
       </transition>
 
@@ -84,7 +88,7 @@ import DialectSelector from '@/components/DialectSelector.vue'
 
 import { useEditorStore } from '@/stores/editor'
 import { useConnectionStore } from '@/stores/connection'
-import { createWebSocketClient, type CompletionItem, type Diagnostic } from '@/api/websocket'
+import { createWebSocketClient, type CompletionItem, type DiagnosticEntry } from '@/api/websocket'
 import type { SqlDialect } from '@/stores/editor'
 
 const editorStore = useEditorStore()
@@ -113,11 +117,23 @@ const wsClient = createWebSocketClient({
       message.warning('与 LSP 服务器断开连接')
     }
   },
-  onDiagnostics: (_uri: string, diagnostics: Diagnostic[]) => {
-    editorStore.setDiagnostics(diagnostics)
+  onDiagnosticEntry: (entry: DiagnosticEntry) => {
+    editorStore.setDiagnosticEntry(entry)
     editorStore.setLinting(false)
   },
 })
+
+// Load cached diagnostics history for the current document
+async function loadDiagnosticsHistory() {
+  if (!connectionStore.isConnected) return
+
+  try {
+    const entries = await wsClient.requestDiagnosticsHistory(editorStore.documentUri)
+    editorStore.setHistory(entries)
+  } catch (error) {
+    console.error('Failed to load diagnostics history:', error)
+  }
+}
 
 // Handle content changes
 async function handleContentChange(content: string) {

@@ -1,6 +1,7 @@
 """
 Pydantic schemas for LSP protocol messages.
 """
+from datetime import datetime
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field
@@ -113,6 +114,38 @@ class DiagnosticsParams(BaseModel):
     diagnostics: List[Diagnostic]
 
 
+class DiagnosticComparison(BaseModel):
+    """
+    Diff of diagnostics between the current lint result and the previous one.
+
+    - added: issues present in the current result but not in the previous one
+    - removed: issues present in the previous result but not in the current one
+    - persisting: issues present in both results
+    """
+    added: List[Diagnostic] = Field(default_factory=list)
+    removed: List[Diagnostic] = Field(default_factory=list)
+    persisting: List[Diagnostic] = Field(default_factory=list)
+    previousVersion: Optional[int] = None
+    previousTimestamp: Optional[datetime] = None
+    previousContentDigest: Optional[str] = None
+
+
+class DiagnosticEntry(BaseModel):
+    """
+    A single cached diagnostics result produced by didOpen/didChange/setDialect.
+
+    Entries are kept in-process only (no database) and capped per document URI.
+    """
+    uri: str
+    version: int = Field(..., ge=1, description="Monotonic lint version for the URI")
+    dialect: str
+    contentDigest: str = Field(..., description="SHA-256 hex digest of the document text")
+    timestamp: datetime = Field(..., description="UTC time when the diagnostics were produced")
+    diagnostics: List[Diagnostic] = Field(default_factory=list)
+    trigger: str = Field("didChange", description="What triggered the lint: didOpen | didChange | setDialect")
+    comparison: Optional[DiagnosticComparison] = None
+
+
 class CompletionParams(BaseModel):
     """Parameters for completion request."""
     uri: str
@@ -137,6 +170,8 @@ __all__ = [
     "LSPRequest",
     "LSPResponse",
     "DiagnosticsParams",
+    "DiagnosticComparison",
+    "DiagnosticEntry",
     "CompletionParams",
     "SetDialectParams",
 ]

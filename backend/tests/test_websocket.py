@@ -388,6 +388,246 @@ class TestWebSocketIntegration:
             assert "result" in response
 
 
+class TestDiagnosticsCacheProtocol:
+    """WebSocket tests for diagnostics caching, timestamps and history comparison."""
+
+    @pytest.fixture
+    def client(self):
+        """Create test client."""
+        return TestClient(app)
+
+    def _send(self, websocket, msg_id, method, params):
+        """Helper: send a JSON-RPC request."""
+        websocket.send_json({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "method": method,
+            "params": params,
+        })
+
+    def test_did_open_result_contains_cache_metadata(self, client):
+        """didOpen result must include timestamp, digest, version, dialect."""
+        with client.websocket_connect("/ws?client_id=cache-meta-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {
+                    "uri": "file:///cache-meta.sql",
+                    "languageId": "sql",
+                    "text": "SEL",
+                }
+            })
+            response = websocket.receive_json()
+
+            result = response["result"]
+            assert result["uri"] == "file:///cache-meta.sql"
+            assert "diagnostics" in result
+            # New metadata fields
+            assert isinstance(result["timestamp"], str)
+            assert "T" in result["timestamp"]  # ISO 8601
+            assert len(result["contentDigest"]) == 64  # SHA-256 hex
+            assert result["version"] == 1
+            assert result["dialect"] == "ansi"
+            assert result["trigger"] == "didOpen"
+            assert result["diagnosticCount"] == len(result["diagnostics"])
+            # First result has no previous version to compare with
+            assert "comparison" not in result
+
+    def test_did_change_reports_removed_issues(self, client):
+        """Fixing an issue must show up in comparison.removed."""
+        with client.websocket_connect("/ws?client_id=cache-removed-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            # Broken SQL first
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {
+                    "uri": "file:///cache-removed.sql",
+                    "languageId": "sql",
+                    "text": "SEL",
+                }
+            })
+            websocket.receive_json()
+
+            # Fix it
+            self._send(websocket, 2, "textDocument/didChange", {
+                "textDocument": {"uri": "file:///cache-removed.sql"},
+                "contentChanges": [{"text": "SELECT 1\n"}],
+            })
+            response = websocket.receive_json()
+
+            result = response["result"]
+            assert result["version"] == 2
+            assert result["diagnostics"] == []
+            comparison = result["comparison"]
+            assert comparison["previousVersion"] == 1
+            assert len(comparison["removed"]) == 1
+            assert comparison["removed"][0]["code"] == "PRS"
+            assert comparison["added"] == []
+            assert comparison["persisting"] == []
+            assert "previousTimestamp" in comparison
+            assert "previousContentDigest" in comparison
+
+    def test_did_change_reports_added_issues(self, client):
+        """Introducing an issue must show up in comparison.added."""
+        with client.websocket_connect("/ws?client_id=cache-added-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            # Clean SQL first
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {
+                    "uri": "file:///cache-added.sql",
+                    "languageId": "sql",
+                    "text": "SELECT 1\n",
+                }
+            })
+            websocket.receive_json()
+
+            # Break it
+            self._send(websocket, 2, "textDocument/didChange", {
+                "textDocument": {"uri": "file:///cache-added.sql"},
+                "contentChanges": [{"text": "SEL"}],
+            })
+            response = websocket.receive_json()
+
+            result = response["result"]
+            assert len(result["diagnostics"]) == 1
+            comparison = result["comparison"]
+            assert len(comparison["added"]) == 1
+            assert comparison["added"][0]["code"] == "PRS"
+            assert comparison["removed"] == []
+            assert comparison["persisting"] == []
+
+    def test_diagnostics_history_returns_recent_entries(self, client):
+        """diagnostics/history must return cached entries, newest first."""
+        uri = "file:///cache-history.sql"
+        with client.websocket_connect("/ws?client_id=cache-history-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {"uri": uri, "languageId": "sql", "text": "SEL"}
+            })
+            websocket.receive_json()
+
+            self._send(websocket, 2, "textDocument/didChange", {
+                "textDocument": {"uri": uri},
+                "contentChanges": [{"text": "SELECT 1\n"}],
+            })
+            websocket.receive_json()
+
+            self._send(websocket, 3, "textDocument/didChange", {
+                "textDocument": {"uri": uri},
+                "contentChanges": [{"text": "SELECT 1 FROM\n"}],
+            })
+            websocket.receive_json()
+
+            # Query history
+            self._send(websocket, 4, "diagnostics/history", {"uri": uri})
+            response = websocket.receive_json()
+
+            result = response["result"]
+            assert result["uri"] == uri
+            entries = result["entries"]
+            assert len(entries) == 3
+            # Newest first
+            assert [e["version"] for e in entries] == [3, 2, 1]
+            for entry in entries:
+                assert "timestamp" in entry
+                assert "contentDigest" in entry
+                assert "dialect" in entry
+                assert "trigger" in entry
+                assert entry["diagnosticCount"] == len(entry["diagnostics"])
+
+    def test_diagnostics_history_unknown_uri_is_empty(self, client):
+        """History for an URI never linted must be an empty list."""
+        with client.websocket_connect("/ws?client_id=cache-history-empty") as websocket:
+            websocket.receive_json()  # welcome
+
+            self._send(websocket, 1, "diagnostics/history", {
+                "uri": "file:///never-linted.sql"
+            })
+            response = websocket.receive_json()
+
+            assert response["result"]["entries"] == []
+
+    def test_did_close_clears_cached_history(self, client):
+        """didClose must drop cached entries for the URI."""
+        uri = "file:///cache-close.sql"
+        with client.websocket_connect("/ws?client_id=cache-close-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {"uri": uri, "languageId": "sql", "text": "SEL"}
+            })
+            websocket.receive_json()
+
+            # Close the document (notification, no response expected for it)
+            websocket.send_json({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": uri}},
+            })
+
+            # History should now be empty
+            self._send(websocket, 2, "diagnostics/history", {"uri": uri})
+            response = websocket.receive_json()
+            assert response["id"] == 2
+            assert response["result"]["entries"] == []
+
+    def test_set_dialect_result_contains_cache_metadata(self, client):
+        """setDialect re-lints and must also return timestamp/comparison metadata."""
+        uri = "file:///cache-dialect.sql"
+        with client.websocket_connect("/ws?client_id=cache-dialect-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {"uri": uri, "languageId": "sql", "text": "SELECT 1\n"}
+            })
+            websocket.receive_json()
+
+            self._send(websocket, 2, "setDialect", {
+                "uri": uri,
+                "dialect": "sparksql",
+            })
+            response = websocket.receive_json()
+
+            result = response["result"]
+            assert result["success"] is True
+            assert result["dialect"] == "sparksql"
+            assert result["trigger"] == "setDialect"
+            assert isinstance(result["timestamp"], str)
+            assert len(result["contentDigest"]) == 64
+            assert result["version"] == 2
+            assert "comparison" in result
+
+    def test_history_keeps_at_most_ten_entries(self, client):
+        """The cache must cap history at the 10 most recent results per URI."""
+        uri = "file:///cache-cap.sql"
+        with client.websocket_connect("/ws?client_id=cache-cap-client") as websocket:
+            websocket.receive_json()  # welcome
+
+            self._send(websocket, 1, "textDocument/didOpen", {
+                "textDocument": {"uri": uri, "languageId": "sql", "text": "SELECT 1\n"}
+            })
+            websocket.receive_json()
+
+            # 11 more changes -> 12 results total, only 10 retained
+            for i in range(11):
+                self._send(websocket, i + 2, "textDocument/didChange", {
+                    "textDocument": {"uri": uri},
+                    "contentChanges": [{"text": f"SELECT {i}\n"}],
+                })
+                websocket.receive_json()
+
+            self._send(websocket, 100, "diagnostics/history", {"uri": uri})
+            response = websocket.receive_json()
+
+            entries = response["result"]["entries"]
+            assert len(entries) == 10
+            # Newest retained, oldest evicted
+            assert entries[0]["version"] == 12
+            assert entries[-1]["version"] == 3
+
+
 class TestHTTPEndpoints:
     """Tests for HTTP endpoints."""
     
